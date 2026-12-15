@@ -1,10 +1,4 @@
-/* Runtime tests — the semantic helpers that recompiled code lowers to.
- *
- * These are the instructions whose C translation is *not* obvious, which is
- * exactly the set where a wrong answer hides for months: division edge cases,
- * the unaligned load/store pairs, and the bitfield ops. All inputs are
- * synthetic; nothing here touches a game.
- */
+
 
 #include "psprecomp/recomp_rt.h"
 
@@ -27,8 +21,7 @@ static int failures;
           (label), (unsigned)(got), (unsigned)(want))
 
 static void test_zero_register(void) {
-    /* $zero is hardwired. A recompiled store to it must be a no-op, not a
-     * write — otherwise one bad decode corrupts every later read of $zero. */
+
     psp_cpu_reset();
     psp_set_reg(PSP_REG_ZERO, 0xDEADBEEF);
     CHECK_EQ(psp_cpu.r[PSP_REG_ZERO], 0u, "$zero stays zero");
@@ -38,21 +31,18 @@ static void test_zero_register(void) {
 }
 
 static void test_division(void) {
-    /* MIPS does not trap on divide-by-zero; HI/LO are architecturally
-     * unpredictable. We define them so a recompiled game is deterministic and
-     * can be diffed against the oracle rather than depending on host UB. */
+
     psp_div(100, 7);
     CHECK_EQ(psp_cpu.lo, 14u, "div quotient");
     CHECK_EQ(psp_cpu.hi, 2u,  "div remainder");
 
-    psp_div(0xFFFFFF9Cu /* -100 */, 7);
+    psp_div(0xFFFFFF9Cu , 7);
     CHECK_EQ(psp_cpu.lo, (uint32_t)-14, "signed div quotient");
     CHECK_EQ(psp_cpu.hi, (uint32_t)-2,  "signed div remainder");
 
     psp_div(5, 0);
     CHECK_EQ(psp_cpu.hi, 5u, "div by zero leaves the dividend in hi");
 
-    /* INT_MIN / -1 overflows in C — this must not trap or crash. */
     psp_div(0x80000000u, 0xFFFFFFFFu);
     CHECK_EQ(psp_cpu.lo, 0x80000000u, "INT_MIN / -1 quotient");
     CHECK_EQ(psp_cpu.hi, 0u,           "INT_MIN / -1 remainder");
@@ -65,15 +55,14 @@ static void test_division(void) {
 }
 
 static void test_multiply(void) {
-    psp_mult(0xFFFFFFFFu, 0xFFFFFFFFu);   /* -1 * -1 == 1 */
+    psp_mult(0xFFFFFFFFu, 0xFFFFFFFFu);
     CHECK_EQ(psp_cpu.lo, 1u, "signed mult lo");
     CHECK_EQ(psp_cpu.hi, 0u, "signed mult hi");
 
-    psp_multu(0xFFFFFFFFu, 0xFFFFFFFFu);  /* 0xFFFFFFFE00000001 */
+    psp_multu(0xFFFFFFFFu, 0xFFFFFFFFu);
     CHECK_EQ(psp_cpu.lo, 0x00000001u, "unsigned mult lo");
     CHECK_EQ(psp_cpu.hi, 0xFFFFFFFEu, "unsigned mult hi");
 
-    /* madd accumulates into the existing HI/LO pair. */
     psp_cpu.hi = 0; psp_cpu.lo = 10;
     psp_madd(3, 4);
     CHECK_EQ(psp_cpu.lo, 22u, "madd accumulates");
@@ -84,7 +73,6 @@ static void test_multiply(void) {
 }
 
 static void test_shifts(void) {
-    /* C leaves shift-by->=32 undefined; MIPS masks the amount to 5 bits. */
     CHECK_EQ(psp_sll(1, 32), 1u,  "sll by 32 masks to 0");
     CHECK_EQ(psp_srl(2, 33), 1u,  "srl by 33 masks to 1");
     CHECK_EQ(psp_sra(0x80000000u, 31), 0xFFFFFFFFu, "sra sign-extends");
@@ -133,18 +121,13 @@ static void test_memory(void) {
     CHECK_EQ(psp_read8 (0x08800003u), 0x12u, "little-endian byte 3");
     CHECK_EQ(psp_read16(0x08800000u), 0x5678u, "little-endian halfword");
 
-    /* The three cache-behaviour mirrors must alias the same storage. */
     CHECK_EQ(psp_read32(0x48800000u), 0x12345678u, "uncached mirror aliases RAM");
     CHECK_EQ(psp_read32(0x88800000u), 0x12345678u, "kernel mirror aliases RAM");
 
-    /* Unmapped access is counted, not fatal — the counter is how a recompiled
-     * game tells you the analysis missed something. */
     uint64_t before = psp_mem_bad_access;
     CHECK_EQ(psp_read32(0x00000000u), 0u, "unmapped read returns zero");
     CHECK(psp_mem_bad_access == before + 1, "unmapped read is counted");
 
-    /* An access straddling the end of a region must be rejected outright
-     * rather than reading past the allocation. */
     before = psp_mem_bad_access;
     (void)psp_read32(PSP_VRAM_BASE + PSP_VRAM_SIZE - 2);
     CHECK(psp_mem_bad_access == before + 1, "straddling read is rejected");
@@ -155,20 +138,14 @@ static void test_memory(void) {
 static void test_unaligned(void) {
     CHECK(psp_mem_init() == 0, "memory init");
 
-    /* Lay down a known byte pattern: 00 11 22 33 44 55 66 77. */
     for (uint32_t i = 0; i < 8; i++)
         psp_write8(0x08800000u + i, (uint8_t)(i * 0x11));
 
-    /* The LE compiler idiom for an unaligned 32-bit load at address A is
-     *     lwr rt, A       lwl rt, A+3
-     * Bytes 1..4 are 11 22 33 44, so the loaded word must be 0x44332211. */
     uint32_t rt = 0xCCCCCCCCu;
     rt = psp_lwr(rt, 0x08800001u);
     rt = psp_lwl(rt, 0x08800004u);
     CHECK_EQ(rt, 0x44332211u, "unaligned load via lwr+lwl");
 
-    /* The store idiom, mirrored. Writing 0xAABBCCDD at address 1 must leave
-     * bytes 1..4 as DD CC BB AA and must not disturb bytes 0, 5, 6, 7. */
     psp_swr(0xAABBCCDDu, 0x08800001u);
     psp_swl(0xAABBCCDDu, 0x08800004u);
     CHECK_EQ(psp_read8(0x08800000u), 0x00u, "swl/swr left byte 0 alone");
@@ -178,13 +155,11 @@ static void test_unaligned(void) {
     CHECK_EQ(psp_read8(0x08800004u), 0xAAu, "unaligned store byte 4");
     CHECK_EQ(psp_read8(0x08800005u), 0x55u, "swl/swr left byte 5 alone");
 
-    /* Round-trip: read back what we just stored. */
     rt = 0;
     rt = psp_lwr(rt, 0x08800001u);
     rt = psp_lwl(rt, 0x08800004u);
     CHECK_EQ(rt, 0xAABBCCDDu, "unaligned store then load round-trips");
 
-    /* An aligned address must behave exactly like a plain lw. */
     psp_write32(0x08800010u, 0xFEEDFACEu);
     rt = 0;
     rt = psp_lwr(rt, 0x08800010u);
@@ -195,9 +170,7 @@ static void test_unaligned(void) {
 }
 
 static void test_float_to_word(void) {
-    /* cvt/trunc/round/ceil/floor.w.s: hardware saturation, not a C cast. The
-     * special values and the rounding cases match pspautotests' hardware
-     * record (tests/cpu/fpu/fpu.expected). */
+
     const float nan = psp_bits_to_f32(0x7FC00000u), inf = psp_bits_to_f32(0x7F800000u);
     CHECK_EQ(psp_f2w(nan, 1), 0x7FFFFFFFu, "NaN -> 0x7FFFFFFF");
     CHECK_EQ(psp_f2w(-nan, 0), 0x7FFFFFFFu, "-NaN -> 0x7FFFFFFF");
@@ -206,7 +179,6 @@ static void test_float_to_word(void) {
     CHECK_EQ(psp_f2w(3e9f, 1), 0x7FFFFFFFu, "+overflow saturates");
     CHECK_EQ(psp_f2w(-3e9f, 1), 0x80000000u, "-overflow saturates");
     CHECK_EQ(psp_f2w(-2147483648.0f, 0), 0x80000000u, "-2^31 exact");
-    /* rounding modes: 0 nearest-even, 1 toward zero, 2 up, 3 down */
     CHECK_EQ(psp_f2w(2.5f, 0), 2u, "2.5 nearest -> 2 (even)");
     CHECK_EQ(psp_f2w(3.5f, 0), 4u, "3.5 nearest -> 4 (even)");
     CHECK_EQ(psp_f2w(0.6f, 0), 1u, "0.6 nearest -> 1");

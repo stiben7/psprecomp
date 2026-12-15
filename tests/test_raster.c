@@ -1,14 +1,4 @@
-/* Rasterizer tests — display list in, pixels out.
- *
- * These use hand-built display lists rather than game data, which is the point:
- * the game cannot yet reach its own draw calls, so waiting for it to render
- * would leave this code completely unmeasured until the last blocker clears.
- * A synthetic list exercises the same path the game will take.
- *
- * The checks are on *where* pixels land, not just how many. A rasterizer that
- * fills the whole screen and one that fills the right rectangle both report a
- * nonzero pixel count, and only one of them is correct.
- */
+
 
 #include "psprecomp/hle.h"
 #include "psprecomp/render.h"
@@ -31,11 +21,10 @@ static int failures;
         }                                                      \
     } while (0)
 
-#define FB     0x04000000u          /* eDRAM */
+#define FB     0x04000000u
 #define LIST   0x08800000u
 #define VERTS  0x08810000u
 
-/* VTYPE: 8888 colour, 16-bit position, through mode. */
 #define VTYPE_2D  ((7u << 2) | (2u << 7) | (1u << 23))
 
 static uint32_t call(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2,
@@ -59,26 +48,22 @@ static void cmd(uint8_t op, uint32_t arg) {
 static void begin_list(void) {
     g_pc = 0;
     (void)g_list;
-    /* Addresses do not fit in a 24-bit argument. FBP carries the low 24 bits
-     * and FBW smuggles bits 24-31 in its own top byte; VADDR is relative to
-     * GE_BASE. Getting this wrong yields a plausible-looking address and
-     * silently draws nothing. */
-    cmd(0x10, (VERTS >> 8) & 0xFF0000);            /* BASE */
-    cmd(0x9C, FB & 0xFFFFFF);                      /* FBP */
-    cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);       /* FBW + address high byte */
-    cmd(0x12, VTYPE_2D);                           /* VTYPE */
-    cmd(0x01, VERTS & 0xFFFFFF);                   /* VADDR */
+
+    cmd(0x10, (VERTS >> 8) & 0xFF0000);
+    cmd(0x9C, FB & 0xFFFFFF);
+    cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
+    cmd(0x12, VTYPE_2D);
+    cmd(0x01, VERTS & 0xFFFFFF);
 }
 
 static void end_list(void) {
-    cmd(0x0F, 0);                    /* FINISH */
-    cmd(0x0C, 0);                    /* END */
-    call(0xAB49E76A, LIST, 0, 0, 0); /* sceGeListEnQueue */
+    cmd(0x0F, 0);
+    cmd(0x0C, 0);
+    call(0xAB49E76A, LIST, 0, 0, 0);
 }
 
-/* One 16-bit-position, 8888-colour vertex. Colour precedes position. */
 static void vertex(int idx, int x, int y, uint32_t rgba) {
-    uint32_t a = VERTS + (uint32_t)idx * 12;   /* 4 colour + 6 pos, padded to 12 */
+    uint32_t a = VERTS + (uint32_t)idx * 12;
     psp_write32(a, rgba);
     psp_write16(a + 4, (uint16_t)x);
     psp_write16(a + 6, (uint16_t)y);
@@ -95,14 +80,13 @@ static void clear_fb(void) {
             psp_write32(FB + (uint32_t)(y * 480 + x) * 4, 0);
 }
 
-/* A sprite is the PSP's 2D quad: two vertices, opposite corners. */
 static void test_sprite(void) {
     psp_ge_reset();
     clear_fb();
     begin_list();
     vertex(0, 100, 50, 0xFF0000FFu);
     vertex(1, 200, 150, 0xFF0000FFu);
-    cmd(0x04, (6u << 16) | 2);       /* PRIM sprites, 2 vertices */
+    cmd(0x04, (6u << 16) | 2);
     end_list();
 
     CHECK(psp_ge_pixels() == 100 * 100, "sprite pixel count: %llu (want 10000)",
@@ -110,7 +94,6 @@ static void test_sprite(void) {
     CHECK(pixel(150, 100) == 0xFF0000FFu, "sprite interior: 0x%08X", pixel(150, 100));
     CHECK(pixel(99, 100) == 0, "left of sprite should be untouched: 0x%08X", pixel(99, 100));
     CHECK(pixel(150, 49) == 0, "above sprite should be untouched: 0x%08X", pixel(150, 49));
-    /* Half-open on the far edge, so adjacent sprites tile without overlapping. */
     CHECK(pixel(200, 100) == 0, "far edge is exclusive: 0x%08X", pixel(200, 100));
 }
 
@@ -121,18 +104,15 @@ static void test_triangle(void) {
     vertex(0, 10, 10, 0xFF00FF00u);
     vertex(1, 110, 10, 0xFF00FF00u);
     vertex(2, 10, 110, 0xFF00FF00u);
-    cmd(0x04, (3u << 16) | 3);       /* PRIM triangles */
+    cmd(0x04, (3u << 16) | 3);
     end_list();
 
     CHECK(psp_ge_pixels() > 4000, "triangle should cover ~5000 px, got %llu",
           (unsigned long long)psp_ge_pixels());
     CHECK(pixel(20, 20) == 0xFF00FF00u, "inside triangle: 0x%08X", pixel(20, 20));
-    /* The hypotenuse runs from (110,10) to (10,110); (100,100) is well past it. */
     CHECK(pixel(100, 100) == 0, "outside hypotenuse: 0x%08X", pixel(100, 100));
 }
 
-/* Winding must not matter while back-face culling is unimplemented, or half of
- * any real model silently disappears. */
 static void test_winding(void) {
     psp_ge_reset();
     clear_fb();
@@ -146,8 +126,6 @@ static void test_winding(void) {
           pixel(20, 20));
 }
 
-/* Off-screen geometry must clip, not scribble outside the framebuffer or wrap
- * to the opposite edge. */
 static void test_clipping(void) {
     psp_ge_reset();
     clear_fb();
@@ -163,8 +141,6 @@ static void test_clipping(void) {
     CHECK(pixel(479, 271) == 0, "far corner untouched: 0x%08X", pixel(479, 271));
 }
 
-/* Transformed geometry is not implemented. It must be *counted*, not drawn at
- * the wrong place — wrong pixels are harder to diagnose than no pixels. */
 static void test_transformed_is_skipped(void) {
     psp_ge_reset();
     clear_fb();
@@ -172,7 +148,7 @@ static void test_transformed_is_skipped(void) {
     cmd(0x10, (VERTS >> 8) & 0xFF0000);
     cmd(0x9C, FB & 0xFFFFFF);
     cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
-    cmd(0x12, VTYPE_2D & ~(1u << 23));   /* through bit cleared */
+    cmd(0x12, VTYPE_2D & ~(1u << 23));
     cmd(0x01, VERTS & 0xFFFFFF);
     vertex(0, 10, 10, 0xFFFFFFFFu);
     vertex(1, 110, 110, 0xFFFFFFFFu);
@@ -183,11 +159,6 @@ static void test_transformed_is_skipped(void) {
           (unsigned long long)psp_ge_pixels());
 }
 
-/* Back-face culling of transformed geometry. The front-face register 0x9B is
- * 0 for counter-clockwise (sceGuFrontFace(GU_CCW)) and 1 for clockwise. It was
- * read inverted, which dropped PSP2i's character faces and floors. Identity
- * matrices, a game-style viewport (y scale negative, so NDC y is up), and a
- * triangle that is counter-clockwise on screen. */
 static uint32_t f24(float f) { uint32_t b; memcpy(&b, &f, 4); return b >> 8; }
 
 static int draw_culled_triangle(uint32_t front_face) {
@@ -197,9 +168,9 @@ static int draw_culled_triangle(uint32_t front_face) {
     cmd(0x10, (VERTS >> 8) & 0xFF0000);
     cmd(0x9C, FB & 0xFFFFFF);
     cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
-    cmd(0xD4, 0);                                   /* scissor 0,0 - 479,271 */
+    cmd(0xD4, 0);
     cmd(0xD5, (271u << 10) | 479u);
-    cmd(0x12, (7u << 2) | (3u << 7));               /* 8888 colour, float position, transformed */
+    cmd(0x12, (7u << 2) | (3u << 7));
     cmd(0x01, VERTS & 0xFFFFFF);
     static const float I43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
     static const float I44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
@@ -208,11 +179,10 @@ static int draw_culled_triangle(uint32_t front_face) {
     cmd(0x3E, 0); for (int i = 0; i < 16; i++) cmd(0x3F, f24(I44[i]));
     cmd(0x42, f24(240.0f)); cmd(0x43, f24(-136.0f)); cmd(0x44, f24(0.0f));
     cmd(0x45, f24(2048.0f)); cmd(0x46, f24(2048.0f)); cmd(0x47, f24(0.0f));
-    cmd(0x4C, 1808u * 16); cmd(0x4D, 1912u * 16);   /* screen offset, 12.4 */
-    cmd(0x1D, 1);                                   /* culling on */
+    cmd(0x4C, 1808u * 16); cmd(0x4D, 1912u * 16);
+    cmd(0x1D, 1);
     cmd(0x9B, front_face);
-    /* NDC (-0.5,-0.5), (0.5,-0.5), (0,0.5): counter-clockwise with y up, and
-     * still counter-clockwise on screen once the viewport flips y. */
+
     static const float P[3][2] = { { -0.5f, -0.5f }, { 0.5f, -0.5f }, { 0.0f, 0.5f } };
     for (int i = 0; i < 3; i++) {
         uint32_t a = VERTS + (uint32_t)i * 16, w;
@@ -231,10 +201,6 @@ static void test_cull_front_face(void) {
     CHECK(!draw_culled_triangle(1), "front face CW (0x9B = 1): a CCW triangle is culled");
 }
 
-/* Fog (gpu.c vertex_fog / fog_out): a white triangle at view-space depth z,
- * with sceGuFog(0, 20, red) -- FOG1 = 20, FOG2 = 1 / 20 -- so the factor is
- * (20 + z) / 20, clamped, and rgb = red + (white - red) * factor. Identity
- * matrices make the view-space z the vertex's own. */
 static uint32_t draw_fog_triangle(float z, int fog_on) {
     psp_ge_reset();
     clear_fb();
@@ -244,7 +210,7 @@ static uint32_t draw_fog_triangle(float z, int fog_on) {
     cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
     cmd(0xD4, 0);
     cmd(0xD5, (271u << 10) | 479u);
-    cmd(0x12, (7u << 2) | (3u << 7));               /* 8888 colour, float position, transformed */
+    cmd(0x12, (7u << 2) | (3u << 7));
     cmd(0x01, VERTS & 0xFFFFFF);
     static const float I43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
     static const float I44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
@@ -254,10 +220,10 @@ static uint32_t draw_fog_triangle(float z, int fog_on) {
     cmd(0x42, f24(240.0f)); cmd(0x43, f24(-136.0f)); cmd(0x44, f24(0.0f));
     cmd(0x45, f24(2048.0f)); cmd(0x46, f24(2048.0f)); cmd(0x47, f24(0.0f));
     cmd(0x4C, 1808u * 16); cmd(0x4D, 1912u * 16);
-    cmd(0x1F, fog_on ? 1 : 0);                      /* fog enable */
-    cmd(0xCD, f24(20.0f));                          /* FOG1: far */
-    cmd(0xCE, f24(1.0f / 20.0f));                   /* FOG2: 1 / (far - near) */
-    cmd(0xCF, 0x0000FF);                            /* fog colour: red (0xBBGGRR) */
+    cmd(0x1F, fog_on ? 1 : 0);
+    cmd(0xCD, f24(20.0f));
+    cmd(0xCE, f24(1.0f / 20.0f));
+    cmd(0xCF, 0x0000FF);
     static const float P[3][2] = { { -0.5f, -0.5f }, { 0.5f, -0.5f }, { 0.0f, 0.5f } };
     for (int i = 0; i < 3; i++) {
         uint32_t a = VERTS + (uint32_t)i * 16, w;
@@ -295,20 +261,13 @@ static void test_triangle_strip(void) {
     vertex(1, 110, 10, 0xFFFFFFFFu);
     vertex(2, 10, 110, 0xFFFFFFFFu);
     vertex(3, 110, 110, 0xFFFFFFFFu);
-    cmd(0x04, (4u << 16) | 4);       /* strip: 4 vertices -> 2 triangles */
+    cmd(0x04, (4u << 16) | 4);
     end_list();
 
-    /* Two triangles sharing an edge tile the square without a seam. */
     CHECK(pixel(20, 20) == 0xFFFFFFFFu, "strip tri 0: 0x%08X", pixel(20, 20));
     CHECK(pixel(100, 100) == 0xFFFFFFFFu, "strip tri 1: 0x%08X", pixel(100, 100));
 }
 
-/* A backend's texture cache identifies textures by tex_key. For CLUT formats
- * the key must change with the palette's CONTENTS, not just the CLUT mode:
- * PSP2i draws one CLUT4 UI atlas with several palettes per frame, and the
- * D3D11 cache (which re-validates a key once per frame) reused the first
- * palette for every later draw -- black dialogue text, missing HUD frame,
- * prompt boxes and selection highlights after the game's save flow. */
 #define TEXDATA 0x08820000u
 #define CLUTA   0x08830000u
 #define CLUTB   0x08830040u
@@ -323,11 +282,11 @@ static void key_sync(uint32_t a, uint32_t b) { (void)a; (void)b; }
 static const psp_gpu_backend KEY_BACKEND = { "key-probe", key_draw, key_sync, key_sync };
 
 static void clut_sprite(uint32_t clut_addr) {
-    cmd(0xB0, clut_addr & 0xFFFFF0u);              /* CBP */
-    cmd(0xB1, (clut_addr >> 8) & 0x0F0000u);       /* CBW: address bits 24-27 */
-    cmd(0xC5, 3);                                  /* CMODE: 8888 */
-    cmd(0xC4, 2);                                  /* CLOAD: 2 x 32 bytes = 16 entries */
-    cmd(0x04, (6u << 16) | 2);                     /* sprite */
+    cmd(0xB0, clut_addr & 0xFFFFF0u);
+    cmd(0xB1, (clut_addr >> 8) & 0x0F0000u);
+    cmd(0xC5, 3);
+    cmd(0xC4, 2);
+    cmd(0x04, (6u << 16) | 2);
 }
 
 static void test_clut_in_texture_key(void) {
@@ -335,24 +294,23 @@ static void test_clut_in_texture_key(void) {
     psp_ge_reset();
     clear_fb();
     for (uint32_t i = 0; i < 16; i++) {
-        psp_write32(CLUTA + i * 4, 0xFF000000u | i);              /* two different palettes */
+        psp_write32(CLUTA + i * 4, 0xFF000000u | i);
         psp_write32(CLUTB + i * 4, 0xFFFFFFFFu - i);
     }
-    for (uint32_t i = 0; i < 32; i++) psp_write8(TEXDATA + i, 0x11);  /* 8x8 CLUT4 */
+    for (uint32_t i = 0; i < 32; i++) psp_write8(TEXDATA + i, 0x11);
     g_pc = 0;
     cmd(0x10, (VERTS >> 8) & 0xFF0000);
     cmd(0x9C, FB & 0xFFFFFF);
     cmd(0x9D, ((FB >> 8) & 0xFF0000) | 480);
     cmd(0xD4, 0);
     cmd(0xD5, (271u << 10) | 479u);
-    cmd(0x12, 2u | (7u << 2) | (2u << 7) | (1u << 23));   /* 16-bit uv, 8888, 16-bit pos, through */
+    cmd(0x12, 2u | (7u << 2) | (2u << 7) | (1u << 23));
     cmd(0x01, VERTS & 0xFFFFFF);
-    cmd(0x1E, 1);                                  /* texturing on */
-    cmd(0xA0, TEXDATA & 0xFFFFF0u);                /* TBP0 */
-    cmd(0xA8, ((TEXDATA >> 8) & 0x0F0000u) | 8);   /* TBW0 */
-    cmd(0xB8, 3u | (3u << 8));                     /* TSIZE0 8x8 */
-    cmd(0xC3, 4);                                  /* TPSM CLUT4 */
-    /* uv(u16 x2), colour, pos(s16 x3) -> 16-byte vertices */
+    cmd(0x1E, 1);
+    cmd(0xA0, TEXDATA & 0xFFFFF0u);
+    cmd(0xA8, ((TEXDATA >> 8) & 0x0F0000u) | 8);
+    cmd(0xB8, 3u | (3u << 8));
+    cmd(0xC3, 4);
     static const int16_t XY[2][2] = { { 10, 10 }, { 18, 18 } };
     for (int i = 0; i < 2; i++) {
         uint32_t a = VERTS + (uint32_t)i * 16;
@@ -375,9 +333,6 @@ static void test_clut_in_texture_key(void) {
     }
 }
 
-/* The backend interface itself. The software path is the reference every other
- * backend is diffed against, so selection has to be predictable: an unknown
- * name must not silently leave you rendering into nothing. */
 static void test_backend_selection(void) {
     CHECK(psp_render_current() != NULL, "there is always a backend");
     CHECK(strcmp(psp_render_current()->name, "software") == 0,
@@ -386,8 +341,6 @@ static void test_backend_selection(void) {
     CHECK(psp_render_select("null") == 0, "null backend selectable");
     CHECK(strcmp(psp_render_current()->name, "null") == 0, "null is active");
 
-    /* An unknown name keeps the current backend rather than falling back to
-     * something arbitrary -- a typo should not silently change what renders. */
     CHECK(psp_render_select("vulkan-that-does-not-exist") != 0,
           "unknown backend rejected");
     CHECK(strcmp(psp_render_current()->name, "null") == 0,
@@ -395,8 +348,6 @@ static void test_backend_selection(void) {
 
     CHECK(psp_render_select(NULL) != 0, "NULL name rejected");
 
-    /* The null backend must draw nothing: it is what bring-up uses to ask
-     * "did the game request a draw" without pixels confusing the answer. */
     psp_ge_reset();
     clear_fb();
     begin_list();
@@ -410,10 +361,6 @@ static void test_backend_selection(void) {
     CHECK(psp_render_select("software") == 0, "software reselectable");
 }
 
-/* Points and lines on a hardware backend: every pixel the software
- * rasterizer writes arrives as a 1x1 quad on exactly that pixel, with that
- * pixel's colour, and the backend is never asked to sync VRAM (which, on
- * D3D11, was a pipeline stall per draw). */
 static psp_gpu_vertex g_rec[8192];
 static int g_nrec, g_nsync;
 static int rec_draw(const psp_gpu_state *st, const psp_gpu_vertex *v, int n) {
@@ -428,17 +375,16 @@ static void lines_and_points_list(void) {
     begin_list();
     cmd(0xD4, 0);
     cmd(0xD5, (271u << 10) | 479u);
-    /* lines: shallow, steep, diagonal, reversed, with a colour ramp */
     vertex(0, 10, 10, 0xFF0000FFu);  vertex(1, 90, 30, 0xFFFF0000u);
     vertex(2, 20, 40, 0xFF00FF00u);  vertex(3, 30, 120, 0xFF00FF00u);
     vertex(4, 100, 100, 0xFFFFFFFFu); vertex(5, 60, 60, 0xFF808080u);
-    cmd(0x04, (1u << 16) | 6);                     /* PRIM lines, 6 vertices */
+    cmd(0x04, (1u << 16) | 6);
     cmd(0x01, (VERTS + 6 * 12) & 0xFFFFFF);
     vertex(6, 200, 10, 0xFF112233u); vertex(7, 260, 50, 0xFF445566u); vertex(8, 210, 90, 0xFF778899u);
-    cmd(0x04, (2u << 16) | 3);                     /* PRIM line strip */
+    cmd(0x04, (2u << 16) | 3);
     cmd(0x01, (VERTS + 9 * 12) & 0xFFFFFF);
     vertex(9, 300, 200, 0xFFABCDEFu); vertex(10, 301, 200, 0xFF00FFFFu); vertex(11, 450, 5, 0xFFFF00FFu);
-    cmd(0x04, (0u << 16) | 3);                     /* PRIM points */
+    cmd(0x04, (0u << 16) | 3);
     end_list();
 }
 

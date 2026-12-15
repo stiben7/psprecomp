@@ -1,10 +1,4 @@
-/* Savedata encryption tests (src/hle/savecrypt.c on src/hle/chnnlsv.c).
- *
- * Synthetic keys only: every chnnlsv and KIRK key here is made up, so these
- * tests prove the steps are consistent -- what is encrypted decrypts, the
- * file hash catches a wrong key or a changed byte, the PARAM.SFO hashes land
- * where pspsdk's savedata samples put them -- not that the output matches a
- * PSP's. That needs the real keys and a save made on hardware. */
+
 
 #include "psprecomp/hle.h"
 #include "psprecomp/chnnlsv.h"
@@ -25,7 +19,6 @@ static int failures;
         }                                                      \
     } while (0)
 
-/* Made-up keys: byte i of the key for scramble code c is (c * 7 + i * 13) & 0xFF. */
 static int fake_kirk_key(uint32_t code, uint8_t key[16]) {
     for (int i = 0; i < 16; i++) key[i] = (uint8_t)(code * 7 + i * 13);
     return 0;
@@ -36,7 +29,6 @@ static void fake_random(uint8_t *out, uint32_t len) {
     for (uint32_t i = 0; i < len; i++) { g_seed = g_seed * 1103515245u + 12345u; out[i] = (uint8_t)(g_seed >> 16); }
 }
 
-/* A stand-in for the console's own key (KIRK 5 / 8): XOR with a constant. */
 static int fake_fuse(int encrypt, uint8_t *data, uint32_t len) {
     (void)encrypt;
     for (uint32_t i = 0; i < len; i++) data[i] ^= 0x5A;
@@ -59,7 +51,6 @@ static const uint8_t GAME_KEY[16] = { 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 
 
 static void test_round_trip(void) {
     const psp_savedata_crypto *c = psp_savedata_chnnlsv();
-    /* 301352 bytes: PSP2i's SAVEDATA.BIN, not a multiple of 16 */
     static const uint32_t LENS[] = { 1, 15, 16, 17, 2048, 2049, 4096 + 3, 301352 };
     for (int mode = 1; mode <= 3; mode += 2) {
         const uint8_t *key = mode == 3 ? GAME_KEY : NULL;
@@ -75,7 +66,6 @@ static void test_round_trip(void) {
             CHECK(back && blen == len && memcmp(back, plain, len) == 0, "mode %d, %u bytes: round trip", mode, len);
             free(back); back = NULL;
 
-            /* a changed byte, and for mode 3 another key, fail the file hash */
             enc[16 + len / 2] ^= 1;
             CHECK(c->decrypt(mode, enc, elen, key, hash, &back, &blen) != 0, "mode %d, %u bytes: a changed byte fails the hash", mode, len);
             free(back); back = NULL;
@@ -99,7 +89,6 @@ static void test_round_trip(void) {
     free(enc);
 }
 
-/* PARAM.SFO hashes: the slots and flags pspsdk's samples use. */
 static void test_sfo_hash(void) {
     const psp_savedata_crypto *c = psp_savedata_chnnlsv();
     enum { SIZE = 0x1330, PARAMS = 0x11B0 };
@@ -134,8 +123,6 @@ static void test_sfo_hash(void) {
     set_keys(0);
 }
 
-/* The hash is streamed: fed in pieces (as the samples feed IV and data) or
- * whole, it is the same. */
 static void test_hash_pieces(void) {
     static uint8_t buf[16 + 4096];
     for (uint32_t i = 0; i < sizeof buf; i++) buf[i] = (uint8_t)(i * 5 + 3);
@@ -154,7 +141,6 @@ static void test_hash_pieces(void) {
     }
 }
 
-/* The key file is shared with the recompiler: its names are skipped. */
 static void test_key_file(void) {
     const char *path = "test_savecrypt_keys.txt";
     FILE *f = fopen(path, "w");

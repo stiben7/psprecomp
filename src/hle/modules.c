@@ -1,20 +1,4 @@
-/* psprecomp — ModuleMgrForUser and sceUtility's module loader.
- *
- * A PSP game can load further code at run time: firmware modules through
- * sceUtilityLoadModule (codecs, network stack), and PRX files of its own
- * through sceKernelLoadModule. Under static recompilation there is no loader
- * that could run new code, so each request has exactly two honest answers:
- *
- *   - the module's exports are provided by this runtime's HLE (firmware
- *     modules, and Sony libraries a game ships on its disc such as
- *     libfont.prx = sceFont_Library): loading succeeds and yields a module id,
- *     and the game's import stubs for that library already resolve to HLE;
- *   - the module is game code that has not been recompiled into this binary:
- *     loading fails, and says so by path.
- *
- * Which firmware functions are actually implemented is a separate question,
- * answered call by call by psp_hle_call's "unimplemented" report.
- */
+
 
 #include "psprecomp/hle.h"
 
@@ -25,9 +9,9 @@
 #define MODULE_UID_BASE 0x00050000u
 
 #define ERR_UNKNOWN_MODULE     0x8002012Eu
-#define ERR_UNSUPPORTED_PRX    0x80020148u   /* this binary cannot run it */
-#define ERR_ALREADY_LOADED     0x80111102u   /* sceUtility: module already loaded */
-#define ERR_NOT_LOADED         0x80111103u   /* sceUtility: module not loaded */
+#define ERR_UNSUPPORTED_PRX    0x80020148u
+#define ERR_ALREADY_LOADED     0x80111102u
+#define ERR_NOT_LOADED         0x80111103u
 
 typedef struct {
     uint32_t uid;
@@ -42,8 +26,6 @@ static uint32_t g_next_uid;
 static uint32_t g_utility_loaded[64];
 static int      g_nutility;
 
-/* Libraries a game may carry on its disc whose exports this runtime provides
- * itself, matched by file name. */
 static const struct { const char *file; const char *library; } HLE_PRX[] = {
     { "libfont.prx", "sceLibFont" },
 };
@@ -63,7 +45,6 @@ static module *find_module(uint32_t uid) {
     return NULL;
 }
 
-/* (path, flags, option) */
 static void hle_LoadModule(void) {
     char path[256];
     psp_str(psp_arg(0), path, sizeof path);
@@ -95,7 +76,6 @@ static void hle_LoadModule(void) {
     psp_ret(SCE_KERNEL_ERROR_NO_MEMORY);
 }
 
-/* (uid, argsize, argp, status*, option) */
 static void hle_StartModule(void) {
     module *m = find_module(psp_arg(0));
     if (!m) { psp_ret(ERR_UNKNOWN_MODULE); return; }
@@ -104,7 +84,6 @@ static void hle_StartModule(void) {
     psp_ret(m->uid);
 }
 
-/* (uid, argsize, argp, status*, option) */
 static void hle_StopModule(void) {
     module *m = find_module(psp_arg(0));
     if (!m) { psp_ret(ERR_UNKNOWN_MODULE); return; }
@@ -120,11 +99,6 @@ static void hle_UnloadModule(void) {
     psp_ret(m->uid);
 }
 
-/* sceUtilityLoadModule(id): a firmware module by number -- 0x01xx network,
- * 0x02xx USB, 0x03xx audio/video codecs, 0x04xx NP, 0x05xx MP4, 0x06xx
- * libfont... All of them are firmware this runtime stands in for, so loading
- * is bookkeeping: the NIDs they export are already registered (or reported
- * as unimplemented when called). */
 static void hle_UtilityLoadModule(void) {
     uint32_t id = psp_arg(0);
     for (int i = 0; i < g_nutility; i++)

@@ -1,11 +1,4 @@
-/* psprecomp — small system libraries: sceUmdUser, scePower, sceRtc,
- * sceImpose, the rest of sceCtrl, the cache-range calls in UtilsForUser and
- * the volatile-memory lock in sceSuspendForUser.
- *
- * Each is a thin surface over a fact about the machine (the disc is in and
- * readable, the clock reads the host's clock, the 4 MB volatile region is at
- * 0x08400000), so each is implemented outright rather than stubbed.
- */
+
 
 #include "psprecomp/hle.h"
 
@@ -21,10 +14,6 @@
 #  include <sys/time.h>
 #endif
 
-/* ---- sceUmdUser ----------------------------------------------------------- */
-
-/* Drive state bits. The disc is always present (the host directory stands in
- * for it); activation is what makes it READY. */
 #define UMD_NOT_PRESENT 0x01
 #define UMD_PRESENT     0x02
 #define UMD_CHANGED     0x04
@@ -46,8 +35,6 @@ static void hle_UmdCheckMedium(void)  { psp_ret(1); }
 static void hle_UmdGetErrorStat(void) { psp_ret(0); }
 static void hle_UmdCancelWait(void)   { psp_ret(0); }
 
-/* Blocks until any of the requested bits is set. Activation is the only
- * transition, and it is made by a game thread, so waiting is per-vblank. */
 static void hle_UmdWaitDriveStat(void) {
     uint32_t want = psp_arg(0);
     while (!(g_umd_stat & want) && psp_sched_active()) psp_sched_wait_vblank(0);
@@ -61,17 +48,12 @@ static void hle_UmdUnregisterCallback(void) {
     psp_ret(0);
 }
 
-/* ---- scePower ------------------------------------------------------------- */
-
-/* Power-callback state word: AC power, battery present, 100% charge. */
 #define POWER_CB_AC_POWER      0x00001000u
 #define POWER_CB_BATTERY_EXIST 0x00000080u
 
 static uint32_t g_power_cb[16];
 static uint32_t g_cpu_mhz = 222, g_bus_mhz = 111;
 
-/* (slot, cbid). Slot -1 picks a free one and returns it. The firmware
- * notifies a newly registered callback with the current power state at once. */
 static void hle_PowerRegisterCallback(void) {
     int32_t slot = (int32_t)psp_arg(0);
     uint32_t cbid = psp_arg(1);
@@ -89,9 +71,6 @@ static void hle_PowerRegisterCallback(void) {
 static void hle_PowerGetCpuClockFrequencyInt(void) { psp_ret(g_cpu_mhz); }
 static void hle_PowerGetBusClockFrequencyInt(void) { psp_ret(g_bus_mhz); }
 
-/* Unnamed (0x469989AD): called as (cpu, cpu, cpu / 2) with a zero-is-success
- * check -- the (pll, cpu, bus) shape of the clock setter. Speed is the host's
- * business, so only the reported frequencies change. */
 static void hle_PowerSetClocks(void) {
     uint32_t cpu = psp_arg(1), bus = psp_arg(2);
     if (cpu < 1 || cpu > 333 || bus < 1 || bus > 167) { psp_ret(0x80000102); return; }
@@ -100,9 +79,6 @@ static void hle_PowerSetClocks(void) {
     psp_ret(0);
 }
 
-/* ---- sceRtc ---------------------------------------------------------------- */
-
-/* Ticks are microseconds since 0001-01-01 00:00:00. */
 #define RTC_UNIX_EPOCH_TICKS 62135596800000000ull
 #define RTC_TICKS_PER_SEC 1000000ull
 
@@ -110,7 +86,7 @@ static uint64_t host_utc_us(void) {
 #ifdef _WIN32
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
-    uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;   /* 100 ns since 1601 */
+    uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
     return t / 10 - 11644473600000000ull;
 #else
     struct timeval tv;
@@ -134,10 +110,6 @@ static int64_t local_offset_us(void) {
     return (int64_t)difftime(mktime(&lt), mktime(&gt)) * 1000000;
 }
 
-/* Civil date <-> day number (days since 1970-01-01), proleptic Gregorian:
- * Howard Hinnant's days_from_civil / civil_from_days, "chrono-Compatible
- * Low-Level Date Algorithms" (http://howardhinnant.github.io/date_algorithms.html),
- * which he donated to the public domain. */
 static int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
     y -= m <= 2;
     const int64_t era = (y >= 0 ? y : y - 399) / 400;
@@ -162,7 +134,6 @@ static void civil_from_days(int64_t z, int *y, unsigned *m, unsigned *d) {
 static uint64_t rd64(uint32_t a) { return (uint64_t)psp_read32(a) | ((uint64_t)psp_read32(a + 4) << 32); }
 static void wr64(uint32_t a, uint64_t v) { psp_write32(a, (uint32_t)v); psp_write32(a + 4, (uint32_t)(v >> 32)); }
 
-/* ScePspDateTime: u16 year, month, day, hour, minute, second; u32 microsecond. */
 static void tick_to_date(uint64_t tick, uint32_t at) {
     uint64_t us_unix = tick - RTC_UNIX_EPOCH_TICKS;
     int64_t secs = (int64_t)(us_unix / RTC_TICKS_PER_SEC);
@@ -202,14 +173,11 @@ static void hle_RtcConvertUtcToLocalTime(void) {
     psp_ret(0);
 }
 
-/* (ScePspDateTime *date, const u64 *tick) */
 static void hle_RtcSetTick(void) {
     tick_to_date(rd64(psp_arg(1)), psp_arg(0));
     psp_ret(0);
 }
 
-/* (u64 *dst, const u64 *src, u64 n) -- the 64-bit count is register-aligned
- * into $a2:$a3. */
 static void hle_RtcTickAddTicks(void) {
     uint64_t n = (uint64_t)psp_arg(2) | ((uint64_t)psp_arg(3) << 32);
     wr64(psp_arg(0), rd64(psp_arg(1)) + n);
@@ -222,22 +190,18 @@ static void hle_RtcTickAddSeconds(void) {
     psp_ret(0);
 }
 
-/* (const ScePspDateTime *date, u64 *time): seconds since the Unix epoch. */
 static void hle_RtcGetTime64_t(void) {
     wr64(psp_arg(1), (date_to_tick(psp_arg(0)) - RTC_UNIX_EPOCH_TICKS) / RTC_TICKS_PER_SEC);
     psp_ret(0);
 }
 
-/* (ScePspDateTime *date, u64 time) -- time in $a2:$a3. */
 static void hle_RtcSetTime64_t(void) {
     uint64_t t = (uint64_t)psp_arg(2) | ((uint64_t)psp_arg(3) << 32);
     tick_to_date(t * RTC_TICKS_PER_SEC + RTC_UNIX_EPOCH_TICKS, psp_arg(0));
     psp_ret(0);
 }
 
-/* ---- sceImpose / sceCtrl / UtilsForUser / sceSuspendForUser ----------------- */
-
-static uint32_t g_lang = 0, g_button = 1;   /* Japanese, circle confirms (a JP disc) */
+static uint32_t g_lang = 0, g_button = 1;
 static void hle_ImposeSetLanguageMode(void) { g_lang = psp_arg(0); g_button = psp_arg(1); psp_ret(0); }
 static void hle_ImposeGetLanguageMode(void) {
     if (psp_arg(0)) psp_write32(psp_arg(0), g_lang);
@@ -247,17 +211,13 @@ static void hle_ImposeGetLanguageMode(void) {
 
 static void hle_CtrlSetIdleCancelThreshold(void) { psp_ret(0); }
 
-/* No data cache sits between the recompiled code and the shared backing store,
- * so range write-back/invalidate have nothing to do. */
 static void hle_CacheRange(void) { psp_ret(0); }
 
-/* The 4 MB volatile region (normally the kernel's suspend buffer) lent to the
- * game: (type, void **ptr, int *size). */
 #define VOLATILE_BASE 0x08400000u
 #define VOLATILE_SIZE 0x00400000u
 static int g_volatile_locked;
 static void hle_VolatileMemLock(void) {
-    if (g_volatile_locked) { psp_ret(0x802B0200); return; }   /* already locked */
+    if (g_volatile_locked) { psp_ret(0x802B0200); return; }
     g_volatile_locked = 1;
     if (psp_arg(1)) psp_write32(psp_arg(1), VOLATILE_BASE);
     if (psp_arg(2)) psp_write32(psp_arg(2), VOLATILE_SIZE);
@@ -269,12 +229,6 @@ static void hle_VolatileMemUnlock(void) {
     psp_ret(0);
 }
 
-/* ---- sceOpenPSID ------------------------------------------------------------ */
-
-/* The console's 16-byte identity. A virtual console has no factory value, so
- * this one is a fixed default (stable across runs, so anything keyed on it --
- * save data, an online account -- stays consistent) that can be replaced with
- * PSPRECOMP_OPENPSID=<32 hex digits>. */
 static void hle_GetOpenPSID(void) {
     uint8_t id[16] = { 0x10, 0x02, 0x00, 0x01, 0x70, 0x73, 0x70, 0x72,
                        0x65, 0x63, 0x6F, 0x6D, 0x70, 0x00, 0x00, 0x01 };
@@ -290,8 +244,6 @@ static void hle_GetOpenPSID(void) {
     for (uint32_t i = 0; i < 16; i++) psp_write8(out + i, id[i]);
     psp_ret(0);
 }
-
-/* ---- registration ----------------------------------------------------------- */
 
 void psp_system_reset(void) {
     g_umd_stat = UMD_PRESENT | UMD_INITED;

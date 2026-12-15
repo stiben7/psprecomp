@@ -1,38 +1,4 @@
-/* psprecomp -- sceMpeg: PSP movies (PSMF) for the game's own player.
- *
- * Sources.
- * - The calls, their arguments, SceMpegRingbuffer (packets +0, data +20,
- *   callback +24 and its argument +28, the handle +40), SceMpegAu (PTS and
- *   DTS as MSB / LSB pairs, ES buffer, size), SceMpegAvcMode and the pixel
- *   formats (0 5650, 1 5551, 2 4444, 3 8888): pspsdk src/mpeg/pspmpeg.h (BSD).
- * - Error codes: uOFW include/video/lib_mpeg.h (MIT). PSP2i itself treats
- *   0x80618001 (NOT_COMPLETED) as "no unit yet, try again".
- * - The stream: an ISO/IEC 13818-1 program stream of 2048-byte packs; a PES
- *   packet's PTS belongs to the first access unit that starts in it, and a
- *   missing DTS equals the PTS. H.264 (ISO/IEC 14496-10) access units start
- *   with an access unit delimiter (NAL type 9).
- * - PSMF details, from the game's 40 movies (port/testwork/psmf_check.py):
- *   "PSMF" header with the stream's offset at +8 and size at +12 (big-endian);
- *   every picture starts with a delimiter; untimed pictures follow at 3003
- *   ticks (29.97 fps); audio is private stream 1 (0xBD) whose payload starts
- *   with 4 bytes (the first is the sub-stream), then ATRAC3plus frames, each
- *   behind an 8-byte header 0F D0 xx yy 00 00 00 00 with the frame's size
- *   (yy & 0x3FF) * 8 + 8 and its channel code in bits 10-12 (2 = stereo).
- * - The calls pspsdk does not describe (sceMpegAvc*YCbCr*, AvcCsc, AvcDecode
- *   Flush, the user data calls; names in THIRD_PARTY.md) follow what PSP2i's
- *   player does with them (0x08DA5C04-0x08DA8200): it sizes, initialises and
- *   hands back its own YCbCr buffers, reads the picture's width and height
- *   at +8 / +12 of the AvcDecodeDetail block and passes them to AvcCsc as
- *   the range { x, y, w, h }, drains with AvcDecodeStopYCbCr until it
- *   returns 0, and takes a ring with every packet free as the movie's end.
- * - Own choices: the memory sizes, the YCbCr buffer layout (a 16-byte header
- *   with width and height, then the Y, Cb, Cr planes), opaque alpha (the
- *   game puts the pictures straight into the displayed frame buffer), and
- *   that no decoding time is emulated.
- *
- * The video decoding is the host's (psp_video_codec, hle.h); the audio uses
- * the ATRAC codec (psp_atrac_get_codec). Without them, pictures are black
- * and the sound silent, with the movie's timing kept. */
+
 
 #include "psprecomp/hle.h"
 #include "psprecomp/mem.h"
@@ -47,13 +13,13 @@
 #define MPEG_ERR_OUT_OF_MEMORY  0x80610022u
 
 #define PACK          2048
-#define MPEG_MEM      0x1000            /* sceMpegQueryMemSize (own choice) */
-#define STREAM_SLOTS  8                 /* handles at +0x200 of the block */
-#define ESBUF_SLOTS   4                 /* handles at +0x400 */
-#define VIDEO_STEP    3003              /* 90 kHz ticks per picture */
-#define AUDIO_FRAME   2048              /* ATRAC3plus samples per frame */
+#define MPEG_MEM      0x1000
+#define STREAM_SLOTS  8
+#define ESBUF_SLOTS   4
+#define VIDEO_STEP    3003
+#define AUDIO_FRAME   2048
 #define YCC_HEADER    16
-#define YCC_MAX       768               /* largest picture side taken (own limit) */
+#define YCC_MAX       768
 
 enum { ST_AVC = 0, ST_ATRAC = 1, ST_PCM = 2, ST_DATA = 3 };
 
@@ -61,34 +27,32 @@ typedef struct { uint32_t off, size; int64_t pts, dts; uint64_t seq; } unit;
 
 typedef struct {
     uint8_t *b;
-    uint32_t len, cap, base;           /* bytes [base, len) are not yet consumed */
+    uint32_t len, cap, base;
     unit    *u;
-    int      n, cap_u, head;           /* units found; next to hand out */
-    /* the PTS of the PES packet being read: for a unit starting in [from, to) */
+    int      n, cap_u, head;
     int64_t  pend_pts, pend_dts;
     uint32_t pend_from, pend_to;
     int      pend;
-    uint32_t scan;                     /* search position */
+    uint32_t scan;
     int64_t  last_pts, last_dts;
-    uint64_t since;                    /* units since the last timed one */
-    /* packets: the one being added (its bytes from pkt_from), the one before,
-     * and the one holding the start of an unfinished audio frame */
+    uint64_t since;
+
     uint64_t seq, prev_seq, part_seq;
     uint32_t pkt_from;
 } es_queue;
 
 typedef struct {
     int      used;
-    uint32_t data;                     /* the handle: points to "LIBMPEG" */
+    uint32_t data;
     uint32_t ring;
     int      pixfmt;
-    uint32_t stream_size;              /* from the header (QueryStreamOffset) */
+    uint32_t stream_size;
     uint64_t bytes_in;
     int      eof;
-    int      reg[STREAM_SLOTS];        /* registered: type + 1 (0 = free) */
+    int      reg[STREAM_SLOTS];
     int      esbuf[ESBUF_SLOTS];
     es_queue video, audio;
-    unit     cur_video, cur_audio;     /* last handed out by Get*Au */
+    unit     cur_video, cur_audio;
     uint8_t *cur_video_b, *cur_audio_b;
     uint32_t cur_video_cap, cur_audio_cap;
     int      have_video, have_audio;
@@ -101,7 +65,7 @@ typedef struct {
 typedef struct {
     int      used;
     uint32_t addr, packets, data, cb, cb_arg;
-    uint64_t seq;                      /* packets put so far */
+    uint64_t seq;
     mpeg_ctx *mpeg;
 } ring_ctx;
 
@@ -127,8 +91,6 @@ static int64_t pes_ts(const uint8_t *p) {
            (int64_t)p[3] << 7 | p[4] >> 1;
 }
 
-/* ---- element stream queues ----------------------------------------------------- */
-
 static void q_free(es_queue *q) { free(q->b); free(q->u); memset(q, 0, sizeof *q); }
 
 static void q_clear(es_queue *q) {
@@ -141,9 +103,8 @@ static void q_clear(es_queue *q) {
     q->pkt_from = 0;
 }
 
-/* Drop what has been consumed, before a packet's bytes are added. */
 static void q_trim(es_queue *q) {
-    if (q->head == q->n && q->base == q->len) {                 /* all consumed: start over */
+    if (q->head == q->n && q->base == q->len) {
         q->len = q->base = q->scan = 0;
         q->n = q->head = 0;
         q->pend = 0;
@@ -171,7 +132,6 @@ static void q_append(es_queue *q, const uint8_t *p, uint32_t n) {
     q->len += n;
 }
 
-/* A unit starting at `off`; it holds the packet its first byte came in. */
 static unit *q_add_unit(es_queue *q, uint32_t off) {
     if (q->n == q->cap_u) {
         q->cap_u = q->cap_u ? q->cap_u * 2 : 64;
@@ -184,7 +144,6 @@ static unit *q_add_unit(es_queue *q, uint32_t off) {
     return u;
 }
 
-/* The PTS / DTS of a unit starting at `off`. */
 static void q_stamp(es_queue *q, unit *u, int64_t step_num, int64_t step_den) {
     if (q->pend && u->off >= q->pend_from && u->off < q->pend_to) {
         u->pts = q->pend_pts;
@@ -201,7 +160,6 @@ static void q_stamp(es_queue *q, unit *u, int64_t step_num, int64_t step_den) {
     u->dts = q->last_dts >= 0 ? q->last_dts + add : u->pts;
 }
 
-/* Video: a new unit at every access unit delimiter. */
 static void video_scan(es_queue *q) {
     uint32_t i = q->scan;
     while (i + 4 <= q->len) {
@@ -219,12 +177,11 @@ static void video_scan(es_queue *q) {
     q->scan = i;
 }
 
-/* Audio: 8-byte headers, each followed by its frame. */
 static void audio_scan(es_queue *q) {
     for (;;) {
         const uint32_t at = q->scan;
         if (at + 8 > q->len) break;
-        if (q->b[at] != 0x0F || q->b[at + 1] != 0xD0) {          /* lost: find the next header */
+        if (q->b[at] != 0x0F || q->b[at + 1] != 0xD0) {
             uint32_t k = at + 1;
             while (k + 1 < q->len && !(q->b[k] == 0x0F && q->b[k + 1] == 0xD0)) k++;
             mlog("audio: no frame header at %u, skipped %u bytes", at, k - at);
@@ -243,14 +200,11 @@ static void audio_scan(es_queue *q) {
     if (q->scan < q->len && q->scan >= q->pkt_from) q->part_seq = q->seq;
 }
 
-/* The units ready to hand out: all but an unfinished last one. */
 static int q_ready(const es_queue *q, int is_video, int eof) {
     if (q->head >= q->n) return 0;
     if (is_video && q->head == q->n - 1 && !eof) return 0;
     return 1;
 }
-
-/* ---- the program stream ---------------------------------------------------------- */
 
 static int registered(const mpeg_ctx *m, int type) {
     for (int i = 0; i < STREAM_SLOTS; i++) if (m->reg[i] == type + 1) return 1;
@@ -262,14 +216,14 @@ static void demux_pack(mpeg_ctx *m, const uint8_t *pk, uint64_t seq) {
     while (p + 6 <= PACK) {
         if (pk[p] != 0 || pk[p + 1] != 0 || pk[p + 2] != 1) return;
         const uint8_t id = pk[p + 3];
-        if (id == 0xB9) return;                                  /* program end */
+        if (id == 0xB9) return;
         if (id == 0xBA) { p += 14 + (pk[p + 13] & 7); continue; }
         uint32_t len = (uint32_t)pk[p + 4] << 8 | pk[p + 5];
         if (p + 6 + len > PACK) len = PACK - p - 6;
         const uint8_t *b = pk + p + 6;
         p += 6 + len;
         const int video = id == 0xE0, audio = id == 0xBD;
-        if (!video && !audio) continue;                          /* 0xBB, 0xBE, 0xBF, others */
+        if (!video && !audio) continue;
         if (len < 3 || len < 3u + b[2]) continue;
         const uint32_t hl = b[2];
         const int64_t pts = (b[1] & 0x80) && hl >= 5 ? pes_ts(b + 3) : -1;
@@ -281,7 +235,7 @@ static void demux_pack(mpeg_ctx *m, const uint8_t *pk, uint64_t seq) {
             if (!registered(m, ST_AVC)) continue;
             q = &m->video;
         } else {
-            if (n < 4 || pay[0] != 0 || !registered(m, ST_ATRAC)) continue;  /* sub-stream 0 */
+            if (n < 4 || pay[0] != 0 || !registered(m, ST_ATRAC)) continue;
             pay += 4; n -= 4;
             q = &m->audio;
         }
@@ -298,8 +252,6 @@ static void demux_pack(mpeg_ctx *m, const uint8_t *pk, uint64_t seq) {
     }
 }
 
-/* Packets the ring still holds: from the oldest one with data a registered
- * stream has not taken. */
 static uint32_t ring_used(const ring_ctx *r) {
     const mpeg_ctx *m = r->mpeg;
     if (!m) return 0;
@@ -314,9 +266,6 @@ static uint32_t ring_used(const ring_ctx *r) {
     return used > r->packets ? r->packets : (uint32_t)used;
 }
 
-/* ---- handles ---------------------------------------------------------------------- */
-
-/* A handle is passed as the SceMpeg itself or as its address. */
 static mpeg_ctx *find_mpeg(uint32_t h) {
     for (int k = 0; k < 2; k++) {
         const uint32_t v = k ? psp_read32(h) : h;
@@ -369,11 +318,10 @@ static void write_au(uint32_t au, const unit *u) {
     psp_write32(au + 20, u->size);
 }
 
-/* Take the next unit of a queue into the current one. */
 static int take_unit(mpeg_ctx *m, es_queue *q, int is_video, unit *cur, uint8_t **cb, uint32_t *cap) {
     if (!q_ready(q, is_video, m->eof)) return 0;
     unit *u = &q->u[q->head];
-    if (is_video && q->head == q->n - 1) u->size = q->len - u->off;   /* the last, at the end */
+    if (is_video && q->head == q->n - 1) u->size = q->len - u->off;
     if (u->size > *cap) { *cap = u->size; *cb = realloc(*cb, *cap); }
     memcpy(*cb, q->b + u->off, u->size);
     *cur = *u;
@@ -382,8 +330,6 @@ static int take_unit(mpeg_ctx *m, es_queue *q, int is_video, unit *cur, uint8_t 
     return 1;
 }
 
-/* ---- the calls ------------------------------------------------------------------- */
-
 static void hle_Init(void)   { psp_ret(0); }
 static void hle_Finish(void) { psp_ret(0); }
 
@@ -391,7 +337,6 @@ static void hle_QueryMemSize(void) { psp_ret(MPEG_MEM); }
 
 static void hle_RingbufferQueryMemSize(void) { psp_ret(psp_arg(0) * PACK); }
 
-/* (ring, packets, data, size, callback, callback argument) */
 static void hle_RingbufferConstruct(void) {
     const uint32_t ring = psp_arg(0), packets = psp_arg(1), data = psp_arg(2), size = psp_arg(3);
     if (!psp_mem_ptr(ring, 44) || size < packets * PACK || !packets) { psp_ret(MPEG_ERR_INVALID_VALUE); return; }
@@ -421,7 +366,6 @@ static void hle_RingbufferAvailableSize(void) {
     psp_ret(r->packets - ring_used(r));
 }
 
-/* (ring, packets wanted, packets free): the game's callback reads them in. */
 static void hle_RingbufferPut(void) {
     ring_ctx *r = find_ring(psp_arg(0));
     if (!r) { psp_ret(MPEG_ERR_INVALID_VALUE); return; }
@@ -447,7 +391,6 @@ static void hle_RingbufferPut(void) {
     psp_ret((uint32_t)got);
 }
 
-/* (*mpeg, data, size, ring, frame width, 0, 0) */
 static void hle_Create(void) {
     const uint32_t hp = psp_arg(0), data = psp_arg(1), size = psp_arg(2), ring = psp_arg(3);
     if (size < MPEG_MEM || !psp_mem_ptr(data, MPEG_MEM)) { psp_ret(MPEG_ERR_OUT_OF_MEMORY); return; }
@@ -470,16 +413,19 @@ static void hle_Create(void) {
     psp_ret(0);
 }
 
+static void (*g_end_hook)(void);
+void psp_mpeg_set_end_hook(void (*fn)(void)) { g_end_hook = fn; }
+
 static void hle_Delete(void) {
     mpeg_ctx *m = find_mpeg(psp_arg(0));
     if (!m) { psp_ret(MPEG_ERR_INVALID_VALUE); return; }
     close_codecs(m);
     for (int i = 0; i < 4; i++) if (g_ring[i].mpeg == m) g_ring[i].mpeg = NULL;
     m->used = 0;
+    if (g_end_hook) g_end_hook();
     psp_ret(0);
 }
 
-/* (mpeg, header, *offset): also where this player learns the stream's size */
 static void hle_QueryStreamOffset(void) {
     mpeg_ctx *m = find_mpeg(psp_arg(0));
     const uint8_t *h = psp_mem_ptr(psp_arg(1), 16);
@@ -489,7 +435,6 @@ static void hle_QueryStreamOffset(void) {
     psp_ret(0);
 }
 
-/* (header, *size) */
 static void hle_QueryStreamSize(void) {
     const uint8_t *h = psp_mem_ptr(psp_arg(0), 16);
     if (!h || memcmp(h, "PSMF", 4)) { psp_ret(MPEG_ERR_INVALID_VALUE); return; }
@@ -497,7 +442,6 @@ static void hle_QueryStreamSize(void) {
     psp_ret(0);
 }
 
-/* (mpeg, type, number): a handle, or 0 */
 static void hle_RegistStream(void) {
     mpeg_ctx *m = find_mpeg(psp_arg(0));
     const uint32_t type = psp_arg(1);
@@ -528,7 +472,6 @@ static void hle_FreeAvcEsBuf(void) {
     psp_ret(0);
 }
 
-/* (mpeg, es buffer, au): no timestamp yet, no data */
 static void hle_InitAu(void) {
     const uint32_t au = psp_arg(2);
     if (!find_mpeg(psp_arg(0)) || !psp_mem_ptr(au, 24)) { psp_ret(MPEG_ERR_INVALID_VALUE); return; }
@@ -538,8 +481,6 @@ static void hle_InitAu(void) {
     psp_ret(0);
 }
 
-/* (mpeg, *es size, *output size): one ATRAC3plus frame behind its header,
- * the largest the size field allows; one frame of stereo s16 out */
 static void hle_QueryAtracEsSize(void) {
     psp_write32(psp_arg(1), 8 + 0x3FF * 8 + 8);
     psp_write32(psp_arg(2), AUDIO_FRAME * 4);
@@ -552,7 +493,6 @@ static void hle_QueryUserdataEsSize(void) {
     psp_ret(0);
 }
 
-/* (mpeg, stream, au, *attr) */
 static void hle_GetAvcAu(void) {
     mpeg_ctx *m = find_mpeg(psp_arg(0));
     if (!m) { psp_ret(MPEG_ERR_INVALID_VALUE); return; }
@@ -577,10 +517,8 @@ static void hle_GetAtracAu(void) {
     psp_ret(0);
 }
 
-/* No user data is carried. */
 static void hle_GetUserdataAu(void) { psp_ret(MPEG_ERR_NOT_COMPLETED); }
 
-/* (mpeg, au, out, init): one frame of interleaved stereo s16 */
 static void hle_AtracDecode(void) {
     mpeg_ctx *m = find_mpeg(psp_arg(0));
     const uint32_t out = psp_arg(2);
@@ -619,13 +557,10 @@ static void hle_AvcDecodeMode(void) {
     psp_ret(0);
 }
 
-/* ---- pictures ------------------------------------------------------------------- */
-
 static uint32_t ycc_size(int w, int h) {
     return YCC_HEADER + (uint32_t)(w * h) + 2u * (uint32_t)(((w + 1) / 2) * ((h + 1) / 2));
 }
 
-/* (mpeg, mode, width, height, *size) */
 static void hle_AvcQueryYCbCrSize(void) {
     const int w = (int)psp_arg(2), h = (int)psp_arg(3);
     if (w <= 0 || h <= 0 || w > YCC_MAX || h > YCC_MAX) { psp_ret(MPEG_ERR_INVALID_VALUE); return; }
@@ -640,7 +575,6 @@ static void ycc_black(uint32_t buf, int w, int h) {
     memset(p + w * h, 128, 2u * (size_t)(((w + 1) / 2) * ((h + 1) / 2)));
 }
 
-/* (mpeg, mode, width, height, buffer) */
 static void hle_AvcInitYCbCr(void) {
     const int w = (int)psp_arg(2), h = (int)psp_arg(3);
     const uint32_t buf = psp_arg(4);
@@ -653,7 +587,6 @@ static void hle_AvcInitYCbCr(void) {
     psp_ret(0);
 }
 
-/* A YCbCr buffer's size as InitYCbCr wrote it, or 0. */
 static int ycc_dims(uint32_t buf, int *w, int *h) {
     if (!psp_mem_ptr(buf, YCC_HEADER)) return 0;
     *w = (int)psp_read32(buf);
@@ -676,10 +609,8 @@ static void ycc_store(mpeg_ctx *m, uint32_t buf, const psp_video_frame *f) {
     m->pic_h = f->height;
 }
 
-/* The buffer the game wants this picture in: the first of its list. */
 static uint32_t picture_target(uint32_t list) { return psp_mem_ptr(list, 4) ? psp_read32(list) : 0; }
 
-/* (mpeg, au, buffer list, *pictures out) */
 static void hle_AvcDecodeYCbCr(void) {
     mpeg_ctx *m = find_mpeg(psp_arg(0));
     if (!m) { psp_ret(MPEG_ERR_INVALID_VALUE); return; }
@@ -712,7 +643,6 @@ static void hle_AvcDecodeYCbCr(void) {
     psp_ret(0);
 }
 
-/* (mpeg, buffer list, *pictures out): the codec's last held-back picture */
 static void hle_AvcDecodeStopYCbCr(void) {
     mpeg_ctx *m = find_mpeg(psp_arg(0));
     if (!m) { psp_ret(MPEG_ERR_INVALID_VALUE); return; }
@@ -726,7 +656,6 @@ static void hle_AvcDecodeStopYCbCr(void) {
     psp_ret(0);
 }
 
-/* (mpeg, detail): pictures so far at +4, the picture's width +8, height +12 */
 static void hle_AvcDecodeDetail(void) {
     mpeg_ctx *m = find_mpeg(psp_arg(0));
     const uint32_t d = psp_arg(1);
@@ -755,11 +684,6 @@ static void hle_FlushAllStream(void) {
 
 static uint8_t sat8(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
 
-/* One pixel, BT.601 studio range (Y 16..235, C 16..240 around 128) in 10-bit
- * fixed point, packed as the GE's colour format `fmt` with alpha opaque.
- * The factors follow from ITU-R BT.601's Kr = 0.299, Kb = 0.114 with Y scaled
- * by 255/219 and C by 255/224, times 1024: 1.1644 -> 1192, 1.5960 -> 1634,
- * 0.3918 -> 401, 0.8130 -> 832, 2.0172 -> 2066. Returns the bytes written. */
 static int put_pixel(uint8_t *o, int fmt, int luma, int cb, int cr) {
     const int l = (luma - 16) * 1192, u = cb - 128, v = cr - 128;
     const uint8_t r = sat8((l + 1634 * v + 512) >> 10);
@@ -775,8 +699,6 @@ static int put_pixel(uint8_t *o, int fmt, int luma, int cb, int cr) {
     return 2;
 }
 
-/* (mpeg, YCbCr buffer, range {x, y, w, h}, frame width, destination): the
- * range of the picture into the frame at the same place. */
 static void hle_AvcCsc(void) {
     mpeg_ctx *m = find_mpeg(psp_arg(0));
     const uint32_t buf = psp_arg(1), range = psp_arg(2), stride = psp_arg(3), dest = psp_arg(4);

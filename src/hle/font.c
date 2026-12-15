@@ -1,39 +1,4 @@
-/* psprecomp — sceLibFont: the PSP's system fonts (PGF).
- *
- * The firmware's font library renders glyphs from the PGF files in
- * flash0:/font/. Games ask for a font by index into the library's font list
- * (the firmware registry: jpn0 first, then ltn0..ltn15, then kr0), query a
- * character's metrics, and have the library draw the glyph into a buffer of
- * their own, which they then upload as a texture. So the whole job is: parse
- * the PGF, find the glyph, decode its bitmap, and copy it into the guest's
- * buffer in the pixel format asked for.
- *
- * ## The PGF format (what this implements)
- *
- * Little-endian. A 0x188-byte header (revision 2; revision 3 adds a 20-byte
- * extension and compressed char maps, accepted but its compressed tables only
- * skipped), then four metric tables of (x, y) s32 pairs -- dimension, x
- * adjust, y adjust, advance -- then a bit-packed shadow map, a bit-packed char
- * map (code - firstGlyph -> glyph index) and a bit-packed pointer table (glyph
- * index -> 32-bit word offset into the glyph data). Bit fields are read LSB
- * first. Each glyph starts with:
- *
- *     size:14 w:7 h:7 left:7 top:7 (signed) flags:6 shadowFlags:7 shadowId:9
- *     dimension, x adjust, y adjust, advance: each an 8-bit table index if its
- *     flag bit (0x04, 0x08, 0x10, 0x20) is set, else two inline s32s
- *
- * followed by a 4-bit-per-pixel bitmap, nibble run-length coded: a nibble n < 8
- * means "the next value, n+1 times"; n >= 8 means "16-n literal values". Pixels
- * run along rows if flags & 3 == 1, else down columns. Metrics are 26.6 fixed
- * point.
- *
- * Only the four calls PSP2i imports are implemented: NewLib, Open,
- * GetCharInfo and GetCharGlyphImage.
- *
- * A host can stand in for the PGF files with a font of its own
- * (psp_font_set_host): every open font then draws with it, and sceFontOpen
- * succeeds with no PGF file present.
- */
+
 
 #include "psprecomp/hle.h"
 #include "psprecomp/font.h"
@@ -42,12 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ---- PGF parsing ---------------------------------------------------------- */
-
 static int32_t rd_s32(const uint8_t *p) { int32_t v; memcpy(&v, p, 4); return v; }
 static uint16_t rd_u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 
-/* `n` bits (n <= 32) starting at bit `pos` of `base`, LSB first. */
 uint32_t psp_pgf_bits(const uint8_t *base, size_t limit_bytes, uint64_t pos, int n) {
     uint64_t v = 0;
     for (int i = 0; i < n; i++) {
@@ -80,7 +42,7 @@ int psp_pgf_parse(psp_pgf *f, const uint8_t *data, size_t size) {
     const int32_t shadow_len = rd_s32(data + 0x16C), shadow_bpe = rd_s32(data + 0x170);
     if (f->map_bpe <= 0 || f->map_bpe > 32 || f->ptr_bpe <= 0 || f->ptr_bpe > 32) return -1;
 
-    size_t o = rd_u16(data + 2);                   /* header size */
+    size_t o = rd_u16(data + 2);
     int32_t c1_len = 0, c2_len = 0;
     if (f->revision == 3) {
         if (o + 20 > size) return -1;
@@ -127,7 +89,7 @@ int psp_pgf_find(const psp_pgf *f, uint32_t code, psp_pgf_glyph *g) {
     if ((p >> 3) >= f->glyphs_size) return -1;
 
 #define TAKE(n) (p += (n), psp_pgf_bits(f->glyphs, f->glyphs_size, p - (n), (n)))
-    (void)TAKE(14);                                            /* glyph size */
+    (void)TAKE(14);
     g->w = (int)TAKE(7);
     g->h = (int)TAKE(7);
     int v = (int)TAKE(7); g->left = v >= 64 ? v - 128 : v;
@@ -145,7 +107,6 @@ int psp_pgf_find(const psp_pgf *f, uint32_t code, psp_pgf_glyph *g) {
     return 0;
 }
 
-/* The bitmap's 4-bit pixels, read from the glyph data in order. */
 typedef struct { const psp_pgf *f; uint64_t bit; } nib_reader;
 
 static int nib_take(nib_reader *r) {
@@ -154,13 +115,10 @@ static int nib_take(nib_reader *r) {
     return v;
 }
 
-/* Two passes: the run-length code (header comment) is expanded into the
- * pixels' stored order, then each is put at its (x, y) -- stored along rows
- * when flags & 3 == 1, else down columns. */
 int psp_pgf_decode(const psp_pgf *f, const psp_pgf_glyph *g, uint8_t *out) {
     const int w = g->w, h = g->h, n = w * h;
     if (n <= 0) return n == 0 ? 0 : -1;
-    uint8_t seq[127 * 127];                                    /* w and h are 7-bit fields */
+    uint8_t seq[127 * 127];
     nib_reader r = { f, g->bitmap_bit };
     int got = 0;
     while (got < n && (r.bit >> 3) < f->glyphs_size) {
@@ -178,9 +136,6 @@ int psp_pgf_decode(const psp_pgf *f, const psp_pgf_glyph *g, uint8_t *out) {
     return got == n ? 0 : -1;
 }
 
-/* ---- the library ----------------------------------------------------------- */
-
-/* The firmware's font registry, in order: sceFontOpen's index selects from it. */
 static const char *const FONT_FILES[] = {
     "jpn0.pgf",
     "ltn0.pgf", "ltn1.pgf", "ltn2.pgf", "ltn3.pgf", "ltn4.pgf", "ltn5.pgf", "ltn6.pgf", "ltn7.pgf",
@@ -201,8 +156,8 @@ static const char *const FONT_FILES[] = {
 typedef struct { int used; uint8_t *data; psp_pgf pgf; int index; } open_font;
 static open_font g_font[MAX_OPEN];
 static uint32_t  g_libs;
-static uint32_t  g_alt_char = 0x5F;   /* drawn for codes the font lacks */
-static psp_font_host_fn g_host;       /* draws in place of the PGF files when set */
+static uint32_t  g_alt_char = 0x5F;
+static psp_font_host_fn g_host;
 
 void psp_font_set_host(psp_font_host_fn fn) { g_host = fn; }
 
@@ -234,13 +189,11 @@ static uint8_t *load_file(const char *guest, size_t *size) {
     return buf;
 }
 
-/* (const SceFontNewLibParams *params, u32 *errorCode) -> library handle */
 static void hle_NewLib(void) {
     if (psp_arg(1)) psp_write32(psp_arg(1), 0);
     psp_ret(LIB_HANDLE_BASE + (++g_libs));
 }
 
-/* (lib, index, mode, u32 *errorCode) -> font handle */
 static void hle_Open(void) {
     const uint32_t lib = psp_arg(0), index = psp_arg(1), err = psp_arg(3);
     uint32_t e = 0, handle = 0;
@@ -261,7 +214,6 @@ static void hle_Open(void) {
                                 "<root>/flash/font/)\n", path);
                 e = ERR_FONT_FILE_OPEN_FAILED;
             } else {
-                /* Without the file the slot draws only with the host font. */
                 if (!data) memset(&g_font[slot].pgf, 0, sizeof g_font[slot].pgf);
                 g_font[slot].used = 1;
                 g_font[slot].data = data;
@@ -280,9 +232,6 @@ static void hle_Open(void) {
     psp_ret(handle);
 }
 
-/* The glyph for `code`, falling back to the alternate character: from the
- * host font when one is set, else from the font's PGF file. *found is the
- * character actually used. */
 static int find_one(const open_font *f, uint32_t code, psp_pgf_glyph *g) {
     if (g_host) { memset(g, 0, sizeof *g); return g_host(code, g, NULL, 0); }
     return f->data ? psp_pgf_find(&f->pgf, code, g) : -1;
@@ -295,7 +244,6 @@ static int find_glyph(const open_font *f, uint32_t code, psp_pgf_glyph *g, uint3
     return find_one(f, g_alt_char, g);
 }
 
-/* The glyph's bitmap (w*h values 0..15), allocated; NULL on failure. */
 static uint8_t *glyph_pixels(const open_font *f, uint32_t code, const psp_pgf_glyph *g) {
     const size_t n = (size_t)g->w * (size_t)g->h;
     uint8_t *px = (uint8_t *)calloc(n, 1);
@@ -309,10 +257,6 @@ static uint8_t *glyph_pixels(const open_font *f, uint32_t code, const psp_pgf_gl
     return px;
 }
 
-/* SceFontCharInfo: bitmapWidth, bitmapHeight, bitmapLeft, bitmapTop (u32),
- * then 26.6 metrics: width, height, ascender, descender, bearingHX,
- * bearingHY, bearingVX, bearingVY, advanceH, advanceV, then s16 shadowFlags,
- * s16 shadowId. */
 static void hle_GetCharInfo(void) {
     open_font *f = font_arg(psp_arg(0));
     const uint32_t code = psp_arg(1), info = psp_arg(2);
@@ -339,12 +283,9 @@ static void hle_GetCharInfo(void) {
     psp_ret(0);
 }
 
-/* Write one glyph pixel (0..15) into the guest buffer, keeping the brighter
- * of the new and existing value so overlapping glyphs do not erase each
- * other. */
 static void put_pixel(uint32_t buf, uint32_t bpl, int fmt, int x, int y, int v) {
     switch (fmt) {
-    case 0: case 1: {                              /* 4 bpp, low or high nibble first */
+    case 0: case 1: {
         const uint32_t a = buf + (uint32_t)y * bpl + (uint32_t)x / 2;
         uint8_t b = psp_read8(a);
         const int hi = ((x & 1) != 0) == (fmt == 0);
@@ -354,19 +295,19 @@ static void put_pixel(uint32_t buf, uint32_t bpl, int fmt, int x, int y, int v) 
         psp_write8(a, b);
         break;
     }
-    case 2: {                                      /* 8 bpp */
+    case 2: {
         const uint32_t a = buf + (uint32_t)y * bpl + (uint32_t)x;
         int nv = v * 17, old = psp_read8(a);
         psp_write8(a, (uint8_t)(nv > old ? nv : old));
         break;
     }
-    case 3: {                                      /* 24 bpp grey */
+    case 3: {
         const uint32_t a = buf + (uint32_t)y * bpl + (uint32_t)x * 3;
         int nv = v * 17, old = psp_read8(a);
         if (nv > old) for (int k = 0; k < 3; k++) psp_write8(a + (uint32_t)k, (uint8_t)nv);
         break;
     }
-    default: {                                     /* 32 bpp: white, glyph in alpha */
+    default: {
         const uint32_t a = buf + (uint32_t)y * bpl + (uint32_t)x * 4;
         int nv = v * 17, old = psp_read8(a + 3);
         if (nv > old) psp_write32(a, 0x00FFFFFFu | ((uint32_t)nv << 24));
@@ -375,10 +316,6 @@ static void put_pixel(uint32_t buf, uint32_t bpl, int fmt, int x, int y, int v) 
     }
 }
 
-/* SceFontGlyphImage: u32 pixelFormat, s32 xPos64, s32 yPos64, u16 bufWidth,
- * u16 bufHeight, u16 bytesPerLine, u16 pad, u32 buffer. The glyph bitmap's
- * top-left goes at (xPos64 >> 6, yPos64 >> 6); callers position it using the
- * left/top values from GetCharInfo. */
 static void hle_GetCharGlyphImage(void) {
     open_font *f = font_arg(psp_arg(0));
     const uint32_t code = psp_arg(1), img = psp_arg(2);

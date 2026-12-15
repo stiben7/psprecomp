@@ -1,4 +1,3 @@
-/* Function discovery. See analyze.h. */
 
 #include "analyze.h"
 #include "decode.h"
@@ -6,8 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* ---- a growable uint32 list ---------------------------------------------- */
 
 typedef struct { uint32_t *v; int n, cap; } u32list;
 
@@ -28,10 +25,8 @@ static int u32_contains(const u32list *l, uint32_t x) {
     return 0;
 }
 
-/* ---- per-word bookkeeping ------------------------------------------------ */
-
-#define SEEN_CODE  0x01   /* decoded as an instruction */
-#define SEEN_ENTRY 0x02   /* known function entry */
+#define SEEN_CODE  0x01
+#define SEEN_ENTRY 0x02
 
 static uint32_t word_index(const a_analysis *an, uint32_t addr) {
     return (addr - an->base) >> 2;
@@ -52,26 +47,18 @@ static uint32_t fetch(const a_analysis *an, uint32_t addr) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/* ---- the walk ------------------------------------------------------------ */
-
 typedef struct {
     a_analysis *an;
     uint8_t    *seen;
-    /* Every address known to be a function entry, marked before any walking
-     * starts. Knowing the full entry set up front is what lets a walk tell a
-     * tail call from a local jump, and lets it stop when it runs off the end
-     * of one function into the start of the next. */
+
     uint8_t    *entry_map;
-    /* Ownership of each word, and the entry of the function currently being
-     * traced. Recorded as the walk proceeds so the emitter knows exactly which
-     * instructions belong to which function. */
+
     uint32_t   *owner;
     uint32_t    cur_owner;
     u32list    *func_queue;
     u32list    *imports;
     u32list    *indirects;
-    /* Branch targets already claimed by an earlier walk; promoted to entries
-     * between rounds so they become reachable through dispatch. */
+
     u32list    *cross;
 } walk_ctx;
 
@@ -80,9 +67,6 @@ static int is_known_entry(const walk_ctx *c, uint32_t addr) {
     return c->entry_map[word_index(c->an, addr)] != 0;
 }
 
-/* Record a call target. Import thunks are boundaries, not functions to walk
- * into: they get patched at load time and their contents in the file are
- * meaningless. Everything else is a function entry. */
 static void note_call(walk_ctx *c, uint32_t target) {
     if (is_import_stub(c->an, target)) {
         if (!u32_contains(c->imports, target)) u32_push(c->imports, target);
@@ -92,8 +76,6 @@ static void note_call(walk_ctx *c, uint32_t target) {
     u32_push(c->func_queue, target);
 }
 
-/* Walk one function from `entry`, filling in `out`. Returns 0 if anything was
- * decoded, -1 if the entry was unusable. */
 static int trace_function(walk_ctx *c, uint32_t entry, a_func *out) {
     a_analysis *an = c->an;
     if (!a_in_range(an, entry)) return -1;
@@ -106,21 +88,13 @@ static int trace_function(walk_ctx *c, uint32_t entry, a_func *out) {
     uint32_t insns = 0;
     unsigned has_return = 0, has_indirect = 0, has_vfpu = 0;
 
-    /* Instructions visited by *this* function, so a block shared with an
-     * earlier function does not get walked twice here but is still counted
-     * once globally. */
     while (blocks.n) {
         uint32_t a = blocks.v[--blocks.n];
 
         while (a_in_range(an, a)) {
             uint32_t idx = word_index(an, a);
-            if (c->seen[idx] & SEEN_CODE) break;    /* already walked */
+            if (c->seen[idx] & SEEN_CODE) break;
 
-            /* Arriving at a different function's entry means we walked off the
-             * end of this one — a tail call, or a function that ends without a
-             * visible return. Stop; that address is walked as its own function.
-             * Without this a single trace swallows every function that follows
-             * it in address order. */
             if (a != entry && is_known_entry(c, a)) break;
 
             a_insn in;
@@ -133,16 +107,12 @@ static int trace_function(walk_ctx *c, uint32_t entry, a_func *out) {
             if (a < lo) lo = a;
 
             if (in.op == A_INVALID) {
-                /* Almost always data reached by a bad path. Stop this trace
-                 * rather than manufacturing instructions out of it. */
+
                 an->invalid++;
                 break;
             }
             if (in.op == A_VFPU_UNKNOWN) { an->vfpu++; has_vfpu = 1; }
 
-            /* Every branch and jump has a delay slot that executes before
-             * control transfers, so it is always part of this function and is
-             * always visited — including on paths that leave here. */
             if (in.has_delay_slot) {
                 uint32_t d = a + 4;
                 if (a_in_range(an, d)) {
@@ -162,60 +132,34 @@ static int trace_function(walk_ctx *c, uint32_t entry, a_func *out) {
                 }
             }
 
-            /* A branch or tail-jump into the import thunks is a call into
-             * firmware by another name. It cannot be followed — the thunks are
-             * patched at load time and their file contents are meaningless —
-             * but it must be *recorded*, because the emitter decides what is an
-             * import purely by address range. If the walk does not record it,
-             * the generated code references psp_import_<addr> and the imports
-             * file never defines it: a link error, and one that only shows up
-             * on a module whose imports are not all reached by `jal`.
-             *
-             * The stub region sits immediately after `.text`, so it is outside
-             * the analysed range and the branch/jump paths below skip it
-             * silently. Hence the explicit check here. */
             if (in.has_target && !in.is_indirect && is_import_stub(an, in.target)) {
                 if (!u32_contains(c->imports, in.target))
                     u32_push(c->imports, in.target);
             }
 
             if (in.is_call) {
-                /* jal / jalr / the *al REGIMM forms. Direct calls give us a
-                 * new function; indirect ones we cannot resolve statically. */
+
                 if (in.has_target && !in.is_indirect) note_call(c, in.target);
                 else if (in.is_indirect) has_indirect = 1;
-                a += 8;                     /* past the delay slot; calls return */
+                a += 8;
                 continue;
             }
 
             if (in.is_return) { has_return = 1; break; }
 
             if (in.is_indirect) {
-                /* `jr $rN` — a computed jump, usually a switch table. We
-                 * cannot follow it without resolving the table, so record the
-                 * site and stop. These are the concrete targets for jump-table
-                 * analysis; they are counted rather than silently dropped. */
+
                 has_indirect = 1;
                 if (!u32_contains(c->indirects, a)) u32_push(c->indirects, a);
                 break;
             }
 
             if (in.is_branch) {
-                /* Conditional: the target is another block of this function,
-                 * and execution also falls through past the delay slot. */
+
                 if (in.has_target && a_in_range(an, in.target)) {
                     uint32_t ti = word_index(an, in.target);
                     if ((c->seen[ti] & SEEN_CODE) && !c->entry_map[ti]) {
-                        /* Already claimed by an earlier walk, and not an entry.
-                         * Two functions therefore share this block, which is a
-                         * walk-order artefact rather than a property of the
-                         * code -- whichever was traced first took it.
-                         *
-                         * The emitter cannot express a branch into another C
-                         * function's middle; it degrades to a dispatch, which
-                         * then misses because the address is not an entry.
-                         * Promoting it to one makes it reachable. Over-split
-                         * is the safe direction; unreachable is not. */
+
                         u32_push(c->cross, in.target);
                     } else {
                         u32_push(&blocks, in.target);
@@ -226,43 +170,11 @@ static int trace_function(walk_ctx *c, uint32_t entry, a_func *out) {
             }
 
             if (in.is_jump) {
-                /* Unconditional `j`. MIPS compilers emit `b` — which is
-                 * `beq $zero, $zero` and decodes as a branch — for local
-                 * unconditional flow inside a function. A `j` is therefore
-                 * almost always either a tail call or a loop back-edge, and
-                 * the direction tells them apart:
-                 *
-                 *   backward -> a loop back-edge, a block of this function
-                 *   forward  -> a tail call, the entry of another function
-                 *
-                 * Observed in this module as two-instruction thunks:
-                 *     j 0x00091E38 ; addiu $a0, $zero, 2
-                 * Treating that forward `j` as local flow pulls the callee
-                 * into the thunk and, transitively, swallows most of .text
-                 * into one 121 KB "function".
-                 *
-                 * Over-splitting is the safe direction to err: a wrongly split
-                 * function is still correct code reached through the dispatch
-                 * table, whereas a wrongly merged one has bogus boundaries. */
+
                 if (in.has_target && a_in_range(an, in.target)) {
                     uint32_t bi = word_index(an, in.target);
                     if (in.target <= a && a != entry && !is_known_entry(c, in.target)) {
-                        /* Backward `j` -- a loop back-edge into this function's
-                         * own blocks, unless another walk already claimed the
-                         * target. Then the two functions share a block, exactly
-                         * as for a conditional branch, and for the same reason:
-                         * walk order, not a property of the code.
-                         *
-                         * The emitter cannot express a jump into another C
-                         * function's middle. It degrades to a dispatch, which
-                         * misses because the address was never made an entry --
-                         * observed as `j 0x0000E588` inside the allocator,
-                         * emitted as a dispatch to an undiscovered address
-                         * and missing at run time.
-                         *
-                         * The branch path above has always promoted these. The
-                         * jump path did not, so a whole class of shared block
-                         * stayed unreachable. */
+
                         if ((c->seen[bi] & SEEN_CODE) && !c->entry_map[bi])
                             u32_push(c->cross, in.target);
                         else
@@ -271,7 +183,7 @@ static int trace_function(walk_ctx *c, uint32_t entry, a_func *out) {
                         uint32_t ti = word_index(an, in.target);
                         if (!c->entry_map[ti]) {
                             c->entry_map[ti] = 1;
-                            u32_push(c->func_queue, in.target); /* tail call */
+                            u32_push(c->func_queue, in.target);
                         }
                     }
                 }
@@ -297,30 +209,6 @@ static int trace_function(walk_ctx *c, uint32_t entry, a_func *out) {
     return 0;
 }
 
-/* ---- jump tables --------------------------------------------------------- */
-
-/* MIPS compiles a `switch` into a bounds check, a scaled index, a table load
- * and an indirect jump:
- *
- *     sltiu $at, $key, N          bounds check -- N is the entry count
- *     beqz  $at, default
- *     sll   $t0, $key, 2          scale to a word index
- *     lui   $t1, %hi(table)
- *     addu  $t0, $t0, $t1
- *     lw    $t0, %lo(table)($t0)  load the target
- *     jr    $t0
- *
- * Recovering it means walking backward from the `jr` for the `lw` that fed it,
- * then for the lui/addiu pair that formed the address, then for the sltiu that
- * bounded it. The instructions may be interleaved with unrelated ones, so the
- * search is by register rather than by position.
- *
- * The result is cheap to *verify*, which is what makes this safe: every entry
- * must land inside .text, be instruction-aligned, and decode as a valid
- * instruction. A misidentified table fails those and is rejected wholesale
- * rather than seeding garbage.
- */
-
 static uint32_t image_read32(const a_analysis *an, uint32_t addr) {
     if (!an->image) return 0;
     if (addr < an->image_base || addr + 4 > an->image_base + an->image_size) return 0;
@@ -329,8 +217,6 @@ static uint32_t image_read32(const a_analysis *an, uint32_t addr) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/* How far back to look. A compiler keeps the whole idiom close together; a
- * wider window mostly finds unrelated instructions that happen to match. */
 #define JT_WINDOW 24
 #define JT_MAX_ENTRIES 512
 
@@ -341,7 +227,6 @@ static int resolve_jump_table(a_analysis *an, uint32_t site, u32list *out) {
     a_decode(fetch(an, site), site, &jr);
     const uint8_t target_reg = jr.rs;
 
-    /* Walk back for `lw target_reg, lo(base)`. */
     uint32_t lw_addr = 0;
     a_insn lw;
     memset(&lw, 0, sizeof lw);
@@ -351,24 +236,10 @@ static int resolve_jump_table(a_analysis *an, uint32_t site, u32list *out) {
         a_insn in;
         a_decode(fetch(an, a), a, &in);
         if (in.op == A_LW && in.rt == target_reg) { lw = in; lw_addr = a; break; }
-        /* If something else wrote the register first, this is not the idiom. */
         if (in.op == A_ADDIU && in.rt == target_reg) return 0;
     }
     if (!lw_addr) return 0;
 
-    /* The lw's base is `index + tablebase`, formed by an `addu`. One operand
-     * is the scaled index (from `sll`), the other is the table address. The
-     * address itself is built as lui+addiu -- NOT as the lw's displacement,
-     * which is typically zero:
-     *
-     *     lui   $t3, %hi(table)
-     *     sll   $t0, $key, 2
-     *     addiu $t2, $t3, %lo(table)
-     *     addu  $t0, $t0, $t2
-     *     lw    $rN, 0($t0)
-     *
-     * An earlier attempt looked for the low half in the lw displacement, which
-     * is the other common form, and so matched nothing here. */
     uint8_t cand[2];
     int ncand = 0;
     for (int i = 1; i <= JT_WINDOW && ncand == 0; i++) {
@@ -384,8 +255,6 @@ static int resolve_jump_table(a_analysis *an, uint32_t site, u32list *out) {
     }
     if (!ncand) return 0;
 
-    /* Whichever operand traces back to an lui+addiu pair is the table base;
-     * the other is the index. */
     uint32_t table = 0;
     int found = 0;
     for (int k = 0; k < 2 && !found; k++) {
@@ -397,7 +266,6 @@ static int resolve_jump_table(a_analysis *an, uint32_t site, u32list *out) {
             a_decode(fetch(an, a), a, &ai);
             if (ai.op != A_ADDIU || ai.rt != reg) continue;
 
-            /* Found the low half; now the lui that set its source. */
             for (int j = 1; j <= JT_WINDOW; j++) {
                 uint32_t b = a - (uint32_t)j * 4;
                 if (!a_in_range(an, b)) break;
@@ -414,9 +282,6 @@ static int resolve_jump_table(a_analysis *an, uint32_t site, u32list *out) {
     }
     if (!found) return 0;
 
-    /* Bound the entry count with the sltiu, if we can find it. Without one,
-     * fall back to reading until an entry stops looking like code -- which the
-     * per-entry validation below makes safe. */
     uint32_t limit = JT_MAX_ENTRIES;
     for (int i = 1; i <= JT_WINDOW * 2; i++) {
         uint32_t a = site - (uint32_t)i * 4;
@@ -429,8 +294,6 @@ static int resolve_jump_table(a_analysis *an, uint32_t site, u32list *out) {
         }
     }
 
-    /* Read and validate. Every entry must be code; the first that is not ends
-     * the table. A table that yields nothing valid is rejected entirely. */
     int taken = 0;
     for (uint32_t i = 0; i < limit; i++) {
         uint32_t entry = image_read32(an, table + i * 4);
@@ -443,9 +306,6 @@ static int resolve_jump_table(a_analysis *an, uint32_t site, u32list *out) {
         taken++;
     }
 
-    /* One entry is not evidence of a table -- a single plausible word turns up
-     * by chance. Two consecutive valid code pointers is a much stronger
-     * signal. */
     if (taken < 2) {
         out->n -= taken;
         return 0;
@@ -465,8 +325,7 @@ int a_discover(a_analysis *an, const uint32_t *seeds, int nseeds) {
     an->insns = an->vfpu = an->invalid = 0;
     an->ntables = an->ntable_targets = 0;
     an->bytes_reached = 0;
-    /* The import stubs sit at the end of .text, so their extent is the best
-     * available executable bound when no section header gives one. */
+
     if (!an->text_size && an->stub_addr && an->stub_size)
         an->text_size = an->stub_addr + an->stub_size - an->base;
 
@@ -485,23 +344,14 @@ int a_discover(a_analysis *an, const uint32_t *seeds, int nseeds) {
     walk_ctx ctx = { an, seen, entry_map, owner, A_NO_OWNER,
                      &queue, &imports, &indirects, &cross };
 
-    /* Pass 1: establish the complete set of function entries before walking
-     * anything. Both the tail-call test and the ran-off-the-end test need to
-     * ask "is this somebody's entry?", and neither can answer correctly if
-     * entries are still being discovered as the walk proceeds. */
     for (int i = 0; i < nseeds; i++) {
         if (!a_in_range(an, seeds[i])) continue;
         entry_map[word_index(an, seeds[i])] = 1;
         u32_push(&queue, seeds[i]);
     }
 
-    /* Harvest `jal` targets by linear scan. See the note in analyze.h for why
-     * this is required rather than a nicety on PSP. Duplicates are harmless —
-     * the entry map makes the second sighting a no-op — so no membership test
-     * is done here, which keeps this O(n) rather than O(n^2). */
     if (an->scan_calls) {
-        /* Restricted to the scan range -- see the note in analyze.h. Falls back
-         * to the whole extent if the caller did not set one. */
+
         uint32_t sbase = an->scan_size ? an->scan_base : an->base;
         uint32_t ssize = an->scan_size ? an->scan_size : an->size;
         for (uint32_t off = 0; off + 4 <= ssize; off += 4) {
@@ -522,17 +372,6 @@ int a_discover(a_analysis *an, const uint32_t *seeds, int nseeds) {
     a_func *funcs = NULL;
     int nfuncs = 0, cap = 0;
 
-    /* Two rounds. The first walks everything reachable by control flow; the
-     * second walks whatever the jump tables reveal, which can only be resolved
-     * once the `jr` sites have been found. Tables discovered in round two are
-     * not chased further -- one level covers the switch statements a compiler
-     * actually emits, and unbounded rounds would need a fixpoint check for
-     * very little gain. */
-    /* Iterate to a fixpoint. Each re-walk can expose cross-function branches that
- * the previous walk order hid, so a fixed two rounds leaves some unpromoted --
- * which shows up as a dispatch miss at run time. The cap is a termination
- * guarantee, not an expected limit: entries only ever accumulate, so this
- * converges in a handful of rounds. */
     for (int round = 0; round < 8; round++) {
     if (round > 0) {
         if (!an->image && !cross.n && !indirects.n) break;
@@ -556,22 +395,6 @@ int a_discover(a_analysis *an, const uint32_t *seeds, int nseeds) {
         free(targets.v);
         if (!added) break;
 
-        /* Re-walk everything from a clean slate rather than walking only the
-         * new entries.
-         *
-         * A promoted address was, by definition, already claimed in round one
-         * -- that is why it showed up as a cross-function target. Walking it
-         * again in isolation does nothing: the very first instruction is
-         * already marked as code, so the trace stops immediately and produces
-         * an empty function. The owning function also still contains the code,
-         * so simply stealing it would leave that function with a hole.
-         *
-         * Discarding the round-one result and re-walking with the complete
-         * entry set produces correct, non-overlapping boundaries in one pass,
-         * because every split point is now known before any walking starts --
-         * which is the same reason the entry map is built up front to begin
-         * with. One extra walk is cheap; reconciling overlapping ownership
-         * afterwards is not. */
         memset(seen, 0, nwords);
         for (uint32_t i = 0; i < nwords; i++) owner[i] = A_NO_OWNER;
         an->insns = an->vfpu = an->invalid = 0;
@@ -582,9 +405,6 @@ int a_discover(a_analysis *an, const uint32_t *seeds, int nseeds) {
         if (!queue.n) break;
     }
 
-    /* The queue grows as calls are found; this terminates because every
-     * function entry is marked and never walked twice, and there are finitely
-     * many words. */
     while (queue.n) {
         uint32_t entry = queue.v[--queue.n];
         if (!a_in_range(an, entry)) continue;
@@ -606,7 +426,7 @@ int a_discover(a_analysis *an, const uint32_t *seeds, int nseeds) {
         }
         funcs[nfuncs++] = f;
     }
-    }   /* rounds */
+    }
 
     for (uint32_t i = 0; i < nwords; i++)
         if (seen[i] & SEEN_CODE) an->bytes_reached += 4;
@@ -639,10 +459,8 @@ int a_scan_data_pointers(const a_analysis *an,
         uint32_t v = (uint32_t)region[off] | ((uint32_t)region[off + 1] << 8) |
                      ((uint32_t)region[off + 2] << 16) | ((uint32_t)region[off + 3] << 24);
 
-        if (!a_in_range(an, v)) continue;        /* inside the code extent */
+        if (!a_in_range(an, v)) continue;
 
-        /* Point at something that decodes. A pointer into the middle of a data
-         * table would usually fail this; a genuine function entry never does. */
         a_insn in;
         if (!a_decode(fetch(an, v), v, &in) || in.op == A_INVALID) continue;
 
@@ -652,24 +470,6 @@ int a_scan_data_pointers(const a_analysis *an,
     return found;
 }
 
-/* Code pointers materialised in code rather than stored in data.
- *
- * A static module takes the address of a function with a lui/addiu (or
- * lui/ori) pair, exactly as it takes the address of anything else:
- *
- *     08804160  lui   $s1, 0x880
- *     088041F4  addiu $a1, $s1, 16968     ; 0x08804248 -- user_main
- *     088041F8  jal   sceKernelCreateThread
- *
- * That is how crt0 hands the main thread's entry to the kernel, so a module
- * whose discovery misses it stops forty instructions in. It has no relocation
- * (ET_EXEC), it is not a `jal` target, and it is not a word in .data -- none
- * of the other seed sources can see it.
- *
- * Heuristic, like the data-pointer scan, and validated the same way: the
- * target must lie in the scan range, be aligned, and decode. The pairing is
- * by register within a short window that ends at the first unconditional
- * transfer or the first other write of the `lui` register. */
 #define CP_WINDOW 32
 
 static int writes_reg(const a_insn *in, uint8_t r) {
@@ -683,7 +483,6 @@ static int writes_reg(const a_insn *in, uint8_t r) {
     case A_JAL: case A_BLTZAL: case A_BGEZAL: case A_BLTZALL: case A_BGEZALL:
         return r == PSP_RA_INDEX;
     default:
-        /* R-type forms write rd. */
         return in->fmt == F_RD_RS_RT || in->fmt == F_RD_RT_SA ||
                in->fmt == F_RD_RT_RS || in->fmt == F_RD_RS ||
                in->fmt == F_RD_RT || in->fmt == F_RD ||
@@ -706,10 +505,10 @@ int a_scan_code_pointers(const a_analysis *an, uint32_t *out, int max) {
         const uint8_t r = lui.rt;
         const uint32_t hi = (uint32_t)lui.imm << 16;
 
-        int stop_after = -1;            /* delay slot of a terminating transfer */
-        int past = 0;                   /* beyond it: another path, reached by a branch */
-        uint32_t base = 0;              /* code pointer now held in r (0: none) */
-        int likely_slot = -1;           /* index of a likely branch's delay slot */
+        int stop_after = -1;
+        int past = 0;
+        uint32_t base = 0;
+        int likely_slot = -1;
         for (int i = 1; i <= CP_WINDOW; i++) {
             uint32_t b = a + (uint32_t)i * 4;
             if (!a_in_range(an, b)) break;
@@ -717,18 +516,6 @@ int a_scan_code_pointers(const a_analysis *an, uint32_t *out, int max) {
             a_decode(fetch(an, b), b, &in);
             if (in.op == A_INVALID) break;
 
-            /* The lui can serve several paths: one completes the pair and
-             * jumps away, another, reached by a branch past that jump, adds
-             * its own low half to the same register --
-             *
-             *     08875090  lui   $a3, 0x887           ($a2: lui'd before the split)
-             *     08875094  addiu $a2, $a2, 21876      ; 0x08875574, a callback
-             *     ...       jal / j 0x0887527C
-             *     088750B4  addiu $a2, $a2, 21976      ; 0x088755D8, another callback
-             *
-             * (PSP2i's trade counter.) Past the jump only that form counts,
-             * and only for a target that opens a stack frame (addiu $sp,
-             * $sp, -n): another path may hold anything in r. */
             if (past) {
                 if (in.op == A_ADDIU && in.rs == r && in.rt == r) {
                     uint32_t t = hi + (uint32_t)in.imm;
@@ -745,20 +532,6 @@ int a_scan_code_pointers(const a_analysis *an, uint32_t *out, int max) {
                 continue;
             }
 
-            /* Hand-written code selects one of several entry points into a
-             * block by adjusting the pointer in a likely branch's delay slot
-             * and then jumping through it:
-             *
-             *     08D8B978  lui   $t3, 0x8D9
-             *     08D8B97C  addiu $t3, $t3, -18024    ; 0x08D8B998
-             *     08D8B980  beql  $a3, $zero, 0x08D8B990
-             *     08D8B984  addiu $t3, $t3, 24        ; 0x08D8B9B0
-             *     08D8B988  bgtzl $a3, 0x08D8B990
-             *     08D8B98C  addiu $t3, $t3, 56        ; 0x08D8B9D0
-             *     08D8B990  jr    $t3
-             *
-             * Each adjusted pointer is a target of the `jr`, and it is
-             * relative to the base: at most one of the slots runs. */
             if (base && likely_slot == i && in.op == A_ADDIU && in.rs == r && in.rt == r) {
                 uint32_t t = base + (uint32_t)in.imm;
                 if (t >= sbase && t < sbase + ssize && (t & 3) == 0 && !is_import_stub(an, t)) {
@@ -781,7 +554,6 @@ int a_scan_code_pointers(const a_analysis *an, uint32_t *out, int max) {
                     if (a_decode(fetch(an, t), t, &probe) && probe.op != A_INVALID) {
                         if (found < max) out[found] = t;
                         found++;
-                        /* The pair completed in place: keep following r. */
                         if (in.rt == r && in.op == A_ADDIU && !base) { base = t; continue; }
                     }
                 }
@@ -789,7 +561,7 @@ int a_scan_code_pointers(const a_analysis *an, uint32_t *out, int max) {
             if (writes_reg(&in, r)) break;
             if (stop_after == i) { past = 1; continue; }
             if (in.is_jump || in.is_return || (in.is_indirect && !in.is_call))
-                stop_after = i + 1;     /* the delay slot still executes */
+                stop_after = i + 1;
         }
     }
     return found;

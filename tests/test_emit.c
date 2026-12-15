@@ -1,16 +1,4 @@
-/* Emitter tests — synthetic code only, no game data.
- *
- * The function under test is eight instructions of hand-assembled MIPS chosen
- * to exercise the parts of emission that are actually hard: a conditional
- * branch with a delay slot, a backward-reachable label, and a `jr $ra` whose
- * delay slot must run before the return.
- *
- * The assertions are about the *shape* of the generated C, because that shape
- * is the contract. In particular the branch must read its condition into a
- * temporary before the delay slot runs — if that ever regresses, a delay slot
- * that writes a condition register silently changes which way the branch goes,
- * once in a thousand iterations, in a game nobody can debug.
- */
+
 
 #include "analyze.h"
 #include "emit.h"
@@ -35,16 +23,6 @@ static int failures;
 
 #define BASE 0x08804000u
 
-/* addiu $sp,$sp,-16      prologue
- * sw    $ra,12($sp)
- * addu  $v0,$a0,$a1
- * beq   $v0,$zero,+2     -> the `jr $ra` at BASE+24
- * addiu $v0,$v0,1        delay slot: runs either way, and writes $v0 which
- *                        the branch above just read
- * lw    $ra,12($sp)
- * jr    $ra
- * addiu $sp,$sp,16       delay slot: runs before the return
- */
 static const uint32_t CODE[] = {
     0x27BDFFF0u, 0xAFBF000Cu, 0x00851021u, 0x10400002u,
     0x24420001u, 0x8FBF000Cu, 0x03E00008u, 0x27BD0010u,
@@ -65,7 +43,6 @@ static char *slurp(const char *path, size_t *len) {
     return b;
 }
 
-/* Assert a substring appears, reporting what was missing if not. */
 static void expect_contains(const char *hay, const char *needle, const char *why) {
     if (!strstr(hay, needle)) {
         printf("FAIL %s\n  expected to find: %s\n", why, needle);
@@ -73,12 +50,6 @@ static void expect_contains(const char *hay, const char *needle, const char *why
     }
 }
 
-/* ---- prefixes resolved at recompile time ------------------------------------------
- * The emitter resolves a vpfxs/vpfxt/vpfxd that precedes an operation into a
- * lane plan (a_vpfx_plan_src/_dst) and prints C from it. Here every plan is
- * run against the runtime itself -- psp_vfpu_set_prefix + psp_vadd etc. -- for
- * thousands of random prefixes, registers, sizes and operations, comparing all
- * 128 vector registers bit for bit. */
 static uint32_t g_rng = 12345u;
 static uint32_t rnd(void) { g_rng = g_rng * 1664525u + 1013904223u; return g_rng >> 8; }
 
@@ -107,7 +78,6 @@ static void test_prefix_plans(void) {
             const uint32_t r = rnd();
             start[i] = (r & 7) == 0 ? -0.0f : (float)((int)(r % 2001) - 1000) / 250.0f;
         }
-        /* the runtime */
         memcpy(psp_cpu.v, start, sizeof start);
         psp_vfpu_consume();
         for (int w = 0; w < 3; w++) if (pf[w] >= 0) psp_vfpu_set_prefix(w, (uint32_t)pf[w]);
@@ -127,7 +97,6 @@ static void test_prefix_plans(void) {
         psp_vfpu_consume();
         float want[128];
         memcpy(want, psp_cpu.v, sizeof want);
-        /* the plan (what the emitted C computes) */
         memcpy(psp_cpu.v, start, sizeof start);
         a_vpfx_src S[4], T[4];
         a_vpfx_dst D[4];
@@ -179,7 +148,7 @@ static void test_prefix_plans(void) {
 
 int main(void) {
     test_prefix_plans();
-    setvbuf(stdout, NULL, _IONBF, 0);   /* progress survives a crash */
+    setvbuf(stdout, NULL, _IONBF, 0);
     uint8_t code[sizeof CODE];
     for (size_t i = 0; i < sizeof CODE / sizeof CODE[0]; i++) {
         code[i * 4 + 0] = (uint8_t)(CODE[i]);
@@ -204,7 +173,7 @@ int main(void) {
           (unsigned long long)an.insns);
 
     emit_opts o;
-    memset(&o, 0, sizeof o);           /* no import table: imports must be NULL, not stack garbage */
+    memset(&o, 0, sizeof o);
     o.outdir = ".";
     o.prefix = "t_emit";
     o.module = "synthetic";
@@ -217,17 +186,12 @@ int main(void) {
     expect_contains(src, "void psp_func_08804000(void)",
                     "function is named after its address");
 
-    /* The prologue, lowered to plain C. */
     expect_contains(src, "r_sp = r_sp + -16;", "addiu lowers to arithmetic");
     expect_contains(src, "psp_write32(r_sp + 12, r_ra);", "sw lowers to a memory write");
     expect_contains(src, "r_v0 = r_a0 + r_a1;", "addu lowers to addition");
 
-    /* Every statement carries its address and disassembly. */
     expect_contains(src, "/* 08804000  addiu", "statements carry their disassembly");
 
-    /* THE important one: the branch condition is captured into a temporary
-     * *before* the delay slot executes, because the delay slot writes $v0 and
-     * the hardware read the old value. */
     expect_contains(src, "int _c = (r_v0 == r_zero);",
                     "branch condition is captured before the delay slot");
     {
@@ -238,7 +202,6 @@ int main(void) {
               "ordering must be condition -> delay slot -> branch");
     }
 
-    /* The branch target is a label, and the return runs its delay slot first. */
     expect_contains(src, "L_08804018:", "branch target becomes a label");
     {
         const char *lbl = strstr(src, "L_08804018:");
@@ -247,13 +210,10 @@ int main(void) {
         CHECK(slot && ret, "the `jr $ra` delay slot is emitted before the return");
     }
 
-    /* $zero is never assigned: `addu $v0,$a0,$a1` reads it, but nothing may
-     * write it. A generated `r_zero =` would corrupt every later use. */
     CHECK(strstr(src, "r_zero =") == NULL, "nothing ever assigns $zero");
 
     free(src);
 
-    /* The header declares the function and the registration entry point. */
     char *hdr = slurp("./t_emit_funcs.h", NULL);
     CHECK(hdr != NULL, "generated .h is readable");
     if (hdr) {
@@ -263,7 +223,6 @@ int main(void) {
         free(hdr);
     }
 
-    /* Registration wires the address to the function. */
     src = slurp("./t_emit_funcs.c", NULL);
     if (src) {
         expect_contains(src, "psp_register(0x08804000u, psp_func_08804000);",
@@ -273,16 +232,6 @@ int main(void) {
 
     a_analysis_free(&an);
 
-    /* A conditional call: `bltzal` links and branches only when taken, and the
-     * callee returns to the instruction after the delay slot. The caller must
-     * continue there -- emitting the taken path as `call; return;` silently
-     * dropped the rest of the caller (observed in a game's decompressor).
-     *
-     *   A: bltzal $a0, B     B: jr $ra
-     *      nop                  nop
-     *      addiu $v0,$zero,7
-     *      jr    $ra
-     *      nop                                                              */
     {
         static const uint32_t CALLCODE[] = {
             0x04900004u, 0x00000000u, 0x24020007u, 0x03E00008u,
@@ -314,8 +263,6 @@ int main(void) {
         a_analysis_free(&an2);
     }
 
-    /* A hooked function: its public entry asks the run-time hook table and
-     * falls back to the original body. (CODE from the first test.) */
     {
         a_analysis an5;
         memset(&an5, 0, sizeof an5);
@@ -334,24 +281,17 @@ int main(void) {
         if (s5) {
             expect_contains(s5, "static void psp_orig_08804000(void) { psp_body_08804000(0x08804000u); }",
                             "the original body stays callable");
-            expect_contains(s5, "psp_hook_fn h_ = psp_hook_find(0x08804000u);",
-                            "the hooked entry looks the hook up");
-            expect_contains(s5, "if (h_) h_(psp_orig_08804000); else psp_orig_08804000();",
-                            "the hook gets the original; no hook runs the original");
+            expect_contains(s5, "static psp_hook_fn psp_hk_08804000;",
+                            "the hooked entry has its hook slot");
+            expect_contains(s5, "const psp_hook_fn h_ = psp_hk_08804000;",
+                            "the hooked entry reads its hook slot");
+            expect_contains(s5, "if (h_) { psp_hook_addr = 0x08804000u; h_(psp_orig_08804000); } else psp_body_08804000(0x08804000u);",
+                            "the hook gets the original; no hook runs the body");
             free(s5);
         }
         a_analysis_free(&an5);
     }
 
-    /* VFPU condition branches test the vcmp condition bit named by bits
-     * 18-20. They used to be emitted as never taken, which made PSP2i's
-     * polygon clipper keep and split every vertex at every plane.
-     *
-     *   0: bvt  cc5, 3     (rt = 5 << 2 | 1)
-     *   1: nop
-     *   2: addiu $v0, $zero, 1
-     *   3: jr   $ra
-     *   4: nop                                                              */
     {
         static const uint32_t BCODE[] = {
             0x49150002u, 0x00000000u, 0x24020001u, 0x03E00008u, 0x00000000u,
@@ -378,16 +318,6 @@ int main(void) {
         a_analysis_free(&an4);
     }
 
-    /* vcst takes its constant index from bits 16-20 of the word, not from the
-     * vs field. The index used to be read from vs (always 0), so every vcst
-     * loaded constant 0: PSP2i's heading-to-rotation routine (0x08D2FF54,
-     * angle * VFPU_2_PI before vsin/vcos) became an identity rotation, and
-     * NPCs and enemies all moved along the same world axis.
-     *
-     *   0: vcst.s v32, VFPU_2_PI   (0xD0650020, the word at 0x08D2FF60)
-     *   1: vcst.s v0, VFPU_PI      (0xD0690000)
-     *   2: jr $ra
-     *   3: nop                                                              */
     {
         static const uint32_t CCODE[] = { 0xD0650020u, 0xD0690000u, 0x03E00008u, 0x00000000u };
         uint8_t cc[sizeof CCODE];
@@ -411,19 +341,6 @@ int main(void) {
         a_analysis_free(&an5);
     }
 
-    /* A computed jump into one of several entry points of a block, the
-     * pointer adjusted in likely-branch delay slots (PSP2i's vertex decoder
-     * at 0x08D8B978 picks its float path this way). Every adjusted pointer
-     * is a `jr` target and must be a seed -- only the base used to be, so
-     * the float path was not a dispatchable entry and the game stopped with
-     * "indirect call to 0x08D8B9D0, which is not a recompiled function".
-     *
-     *   0: lui   $t3, 0x0880           6: jr  $t3
-     *   1: addiu $t3, $t3, 0x4020  (8)  7: nop
-     *   2: beql  $a3, $zero, 6          8..11: nop
-     *   3:  addiu $t3, $t3, 8      (10) 12: jr $ra
-     *   4: bgtzl $a3, 6                 13: nop
-     *   5:  addiu $t3, $t3, 16     (12)                                     */
     {
         static const uint32_t JCODE[] = {
             0x3C0B0880u, 0x256B4020u, 0x50E00003u, 0x256B0008u, 0x5CE00001u,

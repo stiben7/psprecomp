@@ -1,28 +1,4 @@
-/* psprecomp -- ad hoc play over the host's link (psprecomp/adhoc.h).
- *
- * The game's ad hoc calls are answered here and carried as small messages
- * over one link per player (the host's: port/host/adhoc_link.c runs it over
- * one TCP connection, the host relaying). Nothing of the PSP's wireless
- * protocol is emulated: the calls keep the meaning pspsdk documents for them
- * (BSD: src/net/pspnet_adhoc.h, pspnet_adhocctl.h, pspnet_adhocmatching.h),
- * and the rest follows what PSP2i's own code expects (port/ADHOC.md).
- *
- * - sceUtilityNetconf with the ad hoc action (PSP2i's Host / Join): starts
- *   the link, which asks the player Host or Join; the dialog ends with 0
- *   once in the session. sceNetAdhocDiscover (no pspsdk names) likewise,
- *   its result word at block + 0x20.
- * - sceNetAdhocctl: the session; the control handler hears "connected"
- *   (event 2 in PSP2i's handler) when the link comes up. Peers are the
- *   link's players.
- * - sceNetAdhocPtp*: reliable streams, one per (player, port pair), as
- *   SYN / ACK / RST / DATA / FIN messages; non-blocking calls answer
- *   0x80410709 ("not yet": PSP2i retries) and a refused connect 0x80410718
- *   (PSP2i reopens and retries), by the game's own handling of them.
- * - sceNetAdhocMatching: host / client matching over HELLO / JOIN /
- *   ACCEPT / COMPLETE / CANCEL / DATA / LEFT messages; the game's callback
- *   gets pspsdk's pspAdhocMatchingEvents, delivered at vblank.
- *
- * Errors without a source are SCE_KERNEL_ERROR_ERROR (pspsdk pspkerror.h). */
+
 
 #include "psprecomp/hle.h"
 #include "psprecomp/adhoc.h"
@@ -34,9 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define ERR_ERROR      0x80020001u    /* SCE_KERNEL_ERROR_ERROR */
-#define ERR_NOT_YET    0x80410709u    /* PSP2i: retry the same call later */
-#define ERR_REFUSED    0x80410718u    /* PSP2i: close, wait, reopen */
+#define ERR_ERROR      0x80020001u
+#define ERR_NOT_YET    0x80410709u
+#define ERR_REFUSED    0x80410718u
 
 static const psp_adhoc_link *g_link;
 void psp_adhoc_set_link(const psp_adhoc_link *link) { g_link = link; }
@@ -70,17 +46,11 @@ static void self_mac(uint8_t m[6]) {
     else memset(m, 0, 6);
 }
 
-/* ---- messages ------------------------------------------------------------------
- * byte 0 the kind; PTP: u16 source port, u16 destination port, then data;
- * matching: u16 port, then the option data. */
 enum { M_PTP_SYN = 1, M_PTP_ACK, M_PTP_RST, M_PTP_DATA, M_PTP_FIN,
        M_HELLO = 16, M_JOIN, M_ACCEPT, M_REJECT, M_CANCEL, M_COMPLETE, M_DATA, M_DATA_ACK, M_LEFT };
 
 #define MSG_MAX 0x4000
 
-/* Messages a player sends to itself: PSP2i's host serves the party and is
- * also one of its clients, connecting to its own MAC. They never touch the
- * link; net_pump takes them first. */
 typedef struct loopmsg { struct loopmsg *next; uint32_t n; uint8_t d[]; } loopmsg;
 static loopmsg *g_loop_head, *g_loop_tail;
 
@@ -112,8 +82,6 @@ static int send_msg(const uint8_t to[6], int kind, uint16_t p1, uint16_t p2, con
     return g_link->send(to, buf, 5 + len);
 }
 
-/* ---- guest scratch for event data ------------------------------------------------ */
-
 #define SCRATCH 0x10000u
 static uint32_t g_scratch, g_scratch_pos;
 
@@ -129,14 +97,10 @@ static uint32_t scratch(const void *data, uint32_t len) {
     return a;
 }
 
-/* ---- events into the game, delivered at vblank (psp_sched_call_interrupt5) ------- */
-
 #define MAX_EVENTS 64
 static struct { uint32_t func; uint32_t a[5]; uint8_t mac[6]; uint8_t *opt; uint32_t optlen; int kind; } g_ev[MAX_EVENTS];
 static int g_nev;
 
-/* kind 0: the control handler (event, error, arg); 1: a matching callback
- * (id, event, &mac, optlen, &opt). */
 static void queue_event(int kind, uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2,
                         const uint8_t *mac, const uint8_t *opt, uint32_t optlen) {
     if (!func || g_nev >= MAX_EVENTS) return;
@@ -161,7 +125,7 @@ static void deliver_events(void) {
             adlog("callback %08X is not a game function: event dropped", g_ev[i].func);
         } else if (g_ev[i].kind == 0) {
             psp_sched_call_interrupt(g_ev[i].func, g_ev[i].a[0], g_ev[i].a[1]);
-        } else if (g_ev[i].kind == 2) {                  /* access point handler: (old, new, event, error, arg) */
+        } else if (g_ev[i].kind == 2) {
             uint32_t a[5] = { g_ev[i].a[0], g_ev[i].a[1], g_ev[i].a[2], 0, g_ev[i].optlen };
             psp_sched_call_interrupt5(g_ev[i].func, a);
         } else {
@@ -173,10 +137,6 @@ static void deliver_events(void) {
     }
 }
 
-/* ---- MAC addresses as text: PSP2i passes the host's address to the
- * players as "xx:xx:xx:xx:xx:xx" and turns it back before connecting ---- */
-
-/* (const uint8_t *mac, char *out) */
 static void ether_ntostr(void) {
     uint8_t m[6];
     char s[18];
@@ -186,15 +146,13 @@ static void ether_ntostr(void) {
     psp_ret(0);
 }
 
-/* A hex digit's value (either case), or -1: its position in the digit list. */
 static int hexval(uint8_t c) {
     static const char DIGITS[] = "0123456789abcdef";
-    const uint8_t lower = (uint8_t)(c | 0x20);           /* 'A'..'F' -> 'a'..'f'; digits keep their value */
+    const uint8_t lower = (uint8_t)(c | 0x20);
     const char *at = c ? strchr(DIGITS, lower) : NULL;
     return at && (c == lower || lower >= 'a') ? (int)(at - DIGITS) : -1;
 }
 
-/* (const char *text, uint8_t *mac): six hex bytes, ':' between them. */
 static void ether_strton(void) {
     const uint32_t s = psp_arg(0);
     uint8_t m[6];
@@ -210,15 +168,10 @@ static void ether_strton(void) {
     psp_ret(0);
 }
 
-/* ---- sceNetAdhocctl ------------------------------------------------------------------ */
-
 #define MAX_HANDLERS 4
 static struct { uint32_t func, arg; } g_handler[MAX_HANDLERS];
 static int g_ctl_connected;
 
-/* Session-control events, as PSP2i's handler (0x08B87BF0) sorts them: after
- * leaving it waits for 2 (0x08B88224 leaves, 0x08B88260 polls the flag 2
- * sets); 1 is joining, 0 an error. */
 enum { CTL_ERROR = 0, CTL_CONNECTED = 1, CTL_DISCONNECTED = 2 };
 static void ctl_event(int event, uint32_t error) {
     for (int i = 0; i < MAX_HANDLERS; i++)
@@ -247,13 +200,6 @@ static void ctl_del_handler(void) {
     psp_ret(0);
 }
 
-/* ---- the access point (sceNetApctl): never connected here ----
- * The handler is (old state, new state, event, error, arg), the states and
- * events as pspsdk pspnet_apctl.h names them: state 0 DISCONNECTED, event 5
- * DISCONNECT_REQUEST. PSP2i's (0x08B87848), after its PSN attempt is refused,
- * calls Disconnect and waits on a semaphore that only its handler signals, on
- * "now disconnected" -- with no call it waited for ever (going back to mode
- * select hung). */
 #define APCTL_STATE_DISCONNECTED 0
 #define APCTL_EVENT_DISCONNECT_REQUEST 5
 static struct { uint32_t func, arg; } g_ap_handler[MAX_HANDLERS];
@@ -279,7 +225,6 @@ static void apctl_disconnect(void) {
     int n = 0;
     for (int i = 0; i < MAX_HANDLERS; i++)
         if (g_ap_handler[i].func) {
-            /* kind 2: a[0..2] old, new, event; the handler's arg rides in optlen */
             const int before = g_nev;
             queue_event(2, g_ap_handler[i].func, APCTL_STATE_DISCONNECTED, APCTL_STATE_DISCONNECTED,
                         APCTL_EVENT_DISCONNECT_REQUEST, NULL, NULL, 0);
@@ -292,16 +237,10 @@ static void apctl_disconnect(void) {
 static void ctl_disconnect(void);
 static void ctl_term(void);
 
-/* Leaving the session does not close the link at once: PSP2i leaves its
- * matching group once the party is formed and carries on, so the link
- * lingers this long and the game taking ad hoc up again (the network
- * dialog, matching, a PTP socket) keeps it. */
-#define LINGER_US 300000000ull          /* 5 minutes: players far apart load at their own pace */
+#define LINGER_US 300000000ull
 static uint64_t g_end_at;
 static void keep_link(void) { g_end_at = 0; }
 
-/* SceNetAdhocctlPeerInfo as PSP2i asks for it (152 bytes; pspsdk: next,
- * nickname[128], mac[6], 6 bytes, then the timestamp, here 64-bit). */
 #define PEER_INFO 152
 static void put_peer(uint32_t a, uint32_t next, const psp_adhoc_peer *p) {
     for (uint32_t i = 0; i < PEER_INFO; i += 4) psp_write32(a + i, 0);
@@ -318,8 +257,6 @@ static int peers(psp_adhoc_peer *out) {
     return g_link && g_link->state() == PSP_ADHOC_LINK_UP ? g_link->peers(out, MAX_PEERS) : 0;
 }
 
-/* (int *length, buf): with buf NULL the bytes needed, else as many entries
- * as fit, linked by next; *length the bytes written. */
 static void ctl_get_peer_list(void) {
     const uint32_t lenp = psp_arg(0), buf = psp_arg(1);
     psp_adhoc_peer p[MAX_PEERS];
@@ -334,7 +271,6 @@ static void ctl_get_peer_list(void) {
     psp_ret(0);
 }
 
-/* (mac, size, info) */
 static void ctl_get_peer_info(void) {
     uint8_t m[6];
     get_mac(psp_arg(0), m);
@@ -346,15 +282,12 @@ static void ctl_get_peer_info(void) {
     psp_ret(ERR_ERROR);
 }
 
-/* sceWlanGetEtherAddr (out): this player's address. */
 static void wlan_ether_addr(void) {
     uint8_t m[6];
     self_mac(m);
     put_mac(psp_arg(0), m);
     psp_ret(0);
 }
-
-/* ---- sceNetAdhocDiscover: the connect step, where the player picks Host / Join -------- */
 
 enum { DS_NONE = 0, DS_RUNNING = 1, DS_DONE = 2 };
 #define DS_RESULT 0x20
@@ -395,7 +328,7 @@ static void ds_stop(void) { g_ds_state = DS_NONE; psp_ret(0); }
 static void leave(const char *what) {
     adlog("the game leaves the session (%s, game %08X): the link stays %llu s", what,
           psp_cpu.r[PSP_REG_RA] - 8, LINGER_US / 1000000);
-    psp_hle_trace_lib_for("sceNet", 180000);         /* the whole load: network calls only */
+    psp_hle_trace_lib_for("sceNet", 180000);
     if (g_link && g_link->state() != PSP_ADHOC_LINK_IDLE && !g_end_at) g_end_at = psp_sched_now_us() + LINGER_US;
     if (g_ctl_connected) ctl_event(CTL_DISCONNECTED, 0);
     g_ctl_connected = 0;
@@ -404,19 +337,11 @@ static void leave(const char *what) {
 static void ctl_disconnect(void) { leave("disconnect"); }
 static void ctl_term(void) { leave("term"); }
 
-/* ---- the network dialog (sceUtilityNetconf): PSP2i's Host opens it with the ad hoc action ----
- * pspsdk psputility_netconf.h: action at +0x30 (after pspUtilityDialogCommon),
- * PSP_NETCONF_ACTION_CONNECT_ADHOC = 2; the dialog states of psputility.h,
- * as PSP2i polls them (INIT, VISIBLE, QUIT, ShutdownStart, FINISHED, NONE);
- * base.result at +0x1C. The ad hoc action asks the player Host / Join (the
- * link) and ends with 0 once in the session; any other action (the
- * infrastructure network) ends with an error after a few updates. */
 enum { NC_NONE = 0, NC_INIT, NC_VISIBLE, NC_QUIT, NC_FINISHED };
 #define NC_ACTION 0x30
 #define NC_RESULT 0x1C
 #define NC_CONNECT_ADHOC 2
-/* After matching, PSP2i's host opens the dialog with action 4 and the
- * players with 5 (the party's own group, made and joined): the same link. */
+
 #define NC_PARTY_HOST 4
 #define NC_PARTY_JOIN 5
 static uint32_t g_nc_param;
@@ -435,7 +360,7 @@ static void nc_init_start(void) {
     g_nc_state = NC_INIT;
     g_nc_updates = 0;
     if (g_nc_adhoc) keep_link();
-    else psp_hle_trace_for(30000);              /* PSN / access point refused: what the game does next (going back hung) */
+    else psp_hle_trace_for(30000);
     g_nc_first = action == NC_CONNECT_ADHOC;
     const int linked = g_link && g_link->state() == PSP_ADHOC_LINK_UP;
     adlog("network dialog: action %u%s", action, !g_nc_adhoc ? " (not ad hoc: unavailable)"
@@ -452,8 +377,7 @@ static void nc_poll(void) {
     }
     const int st = g_link ? g_link->state() : PSP_ADHOC_LINK_FAILED;
     if (st == PSP_ADHOC_LINK_ASKING) return;
-    /* The first dialog (action 2) comes before the game says host or join:
-     * it ends at once, and matching starts the link in the game's role. */
+
     const int up = st == PSP_ADHOC_LINK_UP || (g_nc_first && g_link);
     adlog("network dialog: %s", up ? "in the session" : "cancelled or failed");
     nc_finish(up ? 0 : ERR_ERROR);
@@ -475,8 +399,6 @@ static void nc_shutdown_start(void) {
     psp_ret(0);
 }
 
-/* ---- PTP: reliable streams ------------------------------------------------------------- */
-
 enum { P_FREE = 0, P_LISTEN, P_CLOSED, P_SYN_SENT, P_OPEN, P_PEER_CLOSED };
 #define MAX_PTP 32
 #define MAX_BACKLOG 8
@@ -488,10 +410,10 @@ typedef struct {
     uint32_t rx_len, rx_cap;
     uint32_t sent, rcvd;
     int refused, said;
-    int nback;                                  /* listen: SYNs waiting for Accept */
+    int nback;
     struct { uint8_t mac[6]; uint16_t port; } back[MAX_BACKLOG];
 } ptp;
-static ptp g_ptp[MAX_PTP];                      /* id = index + 1 */
+static ptp g_ptp[MAX_PTP];
 static uint16_t g_next_port = 0x4000;
 
 static ptp *ptp_get(uint32_t id) {
@@ -508,7 +430,6 @@ static void ptp_free(ptp *s) { free(s->rx); memset(s, 0, sizeof *s); }
 
 static void net_pump(void);
 
-/* (srcmac, srcport, destmac, destport, bufsize, delay, count, unk) */
 static void ptp_open(void) {
     keep_link();
     const int id = ptp_new();
@@ -523,7 +444,6 @@ static void ptp_open(void) {
     psp_ret((uint32_t)id);
 }
 
-/* (id, timeout, nonblock) */
 static void ptp_connect(void) {
     ptp *s = ptp_get(psp_arg(0));
     if (!s) { psp_ret(ERR_ERROR); return; }
@@ -541,7 +461,6 @@ static void ptp_connect(void) {
     psp_ret(ERR_NOT_YET);
 }
 
-/* (srcmac, srcport, bufsize, delay, count, queue, unk) */
 static void ptp_listen(void) {
     keep_link();
     const int id = ptp_new();
@@ -552,7 +471,6 @@ static void ptp_listen(void) {
     psp_ret((uint32_t)id);
 }
 
-/* (id, &mac, &port, timeout, nonblock) */
 static void ptp_accept(void) {
     ptp *l = ptp_get(psp_arg(0));
     if (!l || l->state != P_LISTEN) { psp_ret(ERR_ERROR); return; }
@@ -574,7 +492,6 @@ static void ptp_accept(void) {
     psp_ret((uint32_t)id);
 }
 
-/* (id, data, &len, timeout, nonblock) */
 static void ptp_send(void) {
     ptp *s = ptp_get(psp_arg(0));
     const uint32_t data = psp_arg(1), lenp = psp_arg(2);
@@ -594,7 +511,6 @@ static void ptp_send(void) {
     psp_ret(0);
 }
 
-/* (id, buf, &len, timeout, nonblock) */
 static void ptp_recv(void) {
     ptp *s = ptp_get(psp_arg(0));
     const uint32_t buf = psp_arg(1), lenp = psp_arg(2);
@@ -614,7 +530,6 @@ static void ptp_recv(void) {
     psp_ret(0);
 }
 
-/* (id, unk) */
 static void ptp_close(void) {
     ptp *s = ptp_get(psp_arg(0));
     if (s) {
@@ -626,9 +541,6 @@ static void ptp_close(void) {
     psp_ret(0);
 }
 
-/* (int *size, buf): pspsdk ptpStatStruct, 36 bytes each (next, id, mac,
- * peermac, port, peerport, sent, received, then a state word whose values
- * have no source: 4 for an open stream here). */
 #define PTP_STAT 36
 static void ptp_get_stat(void) {
     const uint32_t sizep = psp_arg(0), buf = psp_arg(1);
@@ -698,11 +610,9 @@ static void ptp_message(const uint8_t from[6], int kind, uint16_t sport, uint16_
     if (kind == M_PTP_DATA) send_msg(from, M_PTP_RST, dport, sport, NULL, 0);
 }
 
-/* ---- matching ------------------------------------------------------------------------------ */
-
 enum { MODE_HOST = 1, MODE_CLIENT = 2, MODE_P2P = 3 };
 enum { EV_HELLO = 1, EV_JOIN, EV_LEFT, EV_REJECT, EV_CANCEL, EV_ACCEPT, EV_COMPLETE, EV_TIMEOUT,
-       EV_ERROR, EV_DISCONNECT, EV_DATA, EV_DATA_CONFIRM, EV_DATA_TIMEOUT };   /* pspsdk */
+       EV_ERROR, EV_DISCONNECT, EV_DATA, EV_DATA_CONFIRM, EV_DATA_TIMEOUT };
 enum { MB_NONE = 0, MB_REQUESTED, MB_ACCEPTED, MB_DONE };
 #define MAX_MATCH 4
 #define MAX_MEMBERS 16
@@ -714,14 +624,13 @@ typedef struct {
     uint8_t hello[1024];
     uint32_t hello_len;
     struct { int state; uint8_t mac[6]; } mb[MAX_MEMBERS];
-    int join_held;                             /* a client's JOIN waiting for the join gate */
+    int join_held;
     uint8_t join_mac[6];
     uint8_t join_opt[MSG_MAX];
     uint32_t join_len;
 } matching;
-static matching g_mt[MAX_MATCH];               /* id = index + 1 */
+static matching g_mt[MAX_MATCH];
 
-/* The host's say on a client's JOIN (psp_adhoc_set_join_gate). */
 static int (*g_join_gate)(const uint8_t host[6]);
 void psp_adhoc_set_join_gate(int (*gate)(const uint8_t host[6])) { g_join_gate = gate; }
 
@@ -749,27 +658,17 @@ static void mt_event(matching *m, int event, const uint8_t mac[6], const uint8_t
     queue_event(1, m->callback, (uint32_t)(m - g_mt) + 1, (uint32_t)event, 0, mac, opt, optlen);
 }
 
-/* ---- joining after the start ----
- * At "Begin party play" PSP2i's host stops matching, so its room leaves the
- * other players' lists. While its link stays up, this layer keeps the room:
- * it goes on announcing the host's last HELLO, and answers a late JOIN as
- * the host's matching did for the first players -- the same ACCEPT data,
- * the same matching DATA (the start), then LEFT -- and tells the port
- * (psp_adhoc_set_late_member), which adds the player where the game keeps
- * its party. */
 #define SCRIPT_MAX 8
-typedef struct { int kind; uint32_t len; uint8_t d[2048]; } scripted;   /* PSP2i's party data: 728 bytes */
+typedef struct { int kind; uint32_t len; uint8_t d[2048]; } scripted;
 static struct {
     int active, members, maxpeers;
     uint16_t port;
     uint8_t hello[1024];
     uint32_t hello_len;
     uint64_t next_hello;
-    scripted msg[SCRIPT_MAX];                  /* what the host's matching sent a player, in order */
+    scripted msg[SCRIPT_MAX];
     int nmsg;
-    /* the replay to a late player, paced as a first player sees it: the
-     * accept at once, the party a moment later, "the party starts" once its
-     * game sits in the waiting room (all at once, it never got there) */
+
     uint8_t late[6];
     int next;
     uint64_t next_at;
@@ -779,11 +678,6 @@ static struct {
 static void (*g_late_member)(const uint8_t mac[6], int joined, const uint8_t *join, uint32_t joinlen);
 void psp_adhoc_set_late_member(void (*fn)(const uint8_t mac[6], int joined, const uint8_t *join, uint32_t joinlen)) { g_late_member = fn; }
 
-/* PSP2i's party data (its matching DATA, 728 bytes): u32 type (0 the party,
- * 1 "the party starts"), u32 count, then 4 entries of 180 bytes -- the host
- * first, each the JOIN data its player sent, the MAC at +2. Replayed to a
- * late player, the list is the party as it is now: the host, the players
- * still on the link, and the late one (its JOIN data). */
 #define PARTY_DATA 728
 #define PARTY_ENTRY 180
 #define PARTY_MAX 4
@@ -802,7 +696,7 @@ static void party_rebuild(uint8_t *d, const uint8_t late[6], const uint8_t *join
     if (count > PARTY_MAX) count = PARTY_MAX;
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = d + 8 + i * PARTY_ENTRY;
-        if (i > 0 && (!on_link(e + 2) || !memcmp(e + 2, late, 6))) continue;   /* gone, or this player before */
+        if (i > 0 && (!on_link(e + 2) || !memcmp(e + 2, late, 6))) continue;
         memcpy(out + 8 + n++ * PARTY_ENTRY, e, PARTY_ENTRY);
     }
     if (joinlen == PARTY_ENTRY && n < PARTY_MAX) memcpy(out + 8 + n++ * PARTY_ENTRY, join, PARTY_ENTRY);
@@ -810,11 +704,10 @@ static void party_rebuild(uint8_t *d, const uint8_t late[6], const uint8_t *join
     memcpy(d, out, PARTY_DATA);
 }
 
-/* The host's matching sends a player something: kept for late players. */
 static void room_record(int kind, const uint8_t *d, uint32_t len) {
-    if (kind == M_ACCEPT) g_room.nmsg = 0;     /* each accept starts a player's sequence */
+    if (kind == M_ACCEPT) g_room.nmsg = 0;
     if (len > sizeof g_room.msg[0].d) { adlog("room: a %u-byte message is too long to keep", len); return; }
-    if (g_room.nmsg >= SCRIPT_MAX) {           /* full: the oldest data goes, the accept stays */
+    if (g_room.nmsg >= SCRIPT_MAX) {
         memmove(&g_room.msg[1], &g_room.msg[2], sizeof g_room.msg[0] * (SCRIPT_MAX - 2));
         g_room.nmsg--;
     }
@@ -827,10 +720,6 @@ static void room_record(int kind, const uint8_t *d, uint32_t len) {
     adlog("room: kept for late players: %s, %u bytes:%s", kind == M_ACCEPT ? "accept" : kind == M_LEFT ? "release" : "data", len, hex);
 }
 
-/* The host started alone: nothing was sent to a player, so the messages are
- * made here -- an accept like PSP2i's ("MLT" and 5 letters or digits), and
- * the party data with the host's own entry, found in its HELLO data (the
- * 180 bytes from 2 before its MAC). */
 static int room_make(void) {
     uint8_t me[6];
     self_mac(me);
@@ -849,7 +738,7 @@ static int room_make(void) {
         p->kind = M_DATA;
         p->len = PARTY_DATA;
         memset(p->d, 0, PARTY_DATA);
-        p->d[0] = (uint8_t)t;                          /* 0 the party, 1 it starts */
+        p->d[0] = (uint8_t)t;
         p->d[4] = 1;
         memcpy(p->d + 8, g_room.hello + at, PARTY_ENTRY);
     }
@@ -859,7 +748,7 @@ static int room_make(void) {
 }
 
 static void room_late_join(const uint8_t from[6], const uint8_t *join, uint32_t joinlen) {
-    int present = 1;                                       /* the host and the players still on the link */
+    int present = 1;
     for (int i = 0; i < g_room.nmsg; i++)
         if (g_room.msg[i].kind == M_DATA && g_room.msg[i].len == PARTY_DATA) {
             const uint8_t *d = g_room.msg[i].d;
@@ -876,20 +765,19 @@ static void room_late_join(const uint8_t from[6], const uint8_t *join, uint32_t 
     }
     int have_data = 0;
     for (int i = 0; i < g_room.nmsg; i++) have_data |= g_room.msg[i].kind == M_DATA && g_room.msg[i].len == PARTY_DATA;
-    if (!have_data) room_make();                          /* the host started alone */
+    if (!have_data) room_make();
     adlog("room: %02X:%02X joins late (%d message(s) replayed)", MACTAG(from), g_room.nmsg);
     if (!g_room.nmsg || g_room.msg[0].kind != M_ACCEPT)
         send_msg(from, M_ACCEPT, g_room.port, 0, NULL, 0);
-    for (int i = 0; i < g_room.nmsg; i++)       /* the party as it is now; kept so, for the next late player */
+    for (int i = 0; i < g_room.nmsg; i++)
         if (g_room.msg[i].kind == M_DATA && g_room.msg[i].len == PARTY_DATA) party_rebuild(g_room.msg[i].d, from, join, joinlen);
     memcpy(g_room.late, from, 6);
     g_room.next = 0;
-    g_room.next_at = 0;                                   /* the accept: at once (room_pace) */
+    g_room.next_at = 0;
     g_room.members++;
     if (g_late_member) g_late_member(from, 1, join, joinlen);
 }
 
-/* Sends the late player's next message when it is due (each vblank). */
 static void room_pace(void) {
     if (!g_room.active || g_room.next >= g_room.nmsg || psp_sched_now_us() < g_room.next_at) return;
     const scripted *s = &g_room.msg[g_room.next++];
@@ -905,7 +793,6 @@ static void room_pace(void) {
 static void mt_init(void) { psp_ret(0); }
 static void mt_term(void) { memset(g_mt, 0, sizeof g_mt); psp_ret(0); }
 
-/* (mode, maxpeers, port, bufsize, hellodelay, pingdelay, initcount, msgdelay, callback) */
 static void mt_create(void) {
     for (int i = 0; i < MAX_MATCH; i++)
         if (!g_mt[i].used) {
@@ -918,8 +805,7 @@ static void mt_create(void) {
             g_mt[i].callback = psp_arg(8);
             keep_link();
             if (g_mt[i].mode == MODE_HOST) memset(&g_room, 0, sizeof g_room);
-            /* The game's role, from its matching mode: the link starts here
-             * (host: at once; join: the host's address is asked). */
+
             if (g_link && (g_link->state() == PSP_ADHOC_LINK_IDLE || g_link->state() == PSP_ADHOC_LINK_FAILED))
                 g_link->begin(g_mt[i].mode == MODE_HOST ? PSP_ADHOC_ROLE_HOST : PSP_ADHOC_ROLE_JOIN);
             adlog("matching %d: %s, up to %d players, port %u", i + 1,
@@ -945,7 +831,6 @@ static void set_hello(matching *m, uint32_t len, uint32_t data) {
     }
 }
 
-/* (id, evthpri, evthstack, inthpri, inthstack, optlen, optdata) */
 static void mt_start(void) {
     matching *m = mt_get(psp_arg(0));
     if (!m) { psp_ret(ERR_ERROR); return; }
@@ -958,7 +843,7 @@ static void mt_start(void) {
 static void mt_stop(void) {
     matching *m = mt_get(psp_arg(0));
     if (m && m->running && m->mode == MODE_HOST) {
-        int n = 1;                                         /* the host */
+        int n = 1;
         for (int i = 0; i < MAX_MEMBERS; i++) if (m->mb[i].state == MB_DONE) n++;
         g_room.active = 1;
         g_room.members = n;
@@ -967,7 +852,7 @@ static void mt_stop(void) {
         g_room.hello_len = m->hello_len;
         memcpy(g_room.hello, m->hello, m->hello_len);
         g_room.next_hello = 0;
-        g_room.next = SCRIPT_MAX;                          /* no late player yet: nothing to send */
+        g_room.next = SCRIPT_MAX;
         adlog("room: kept open for late players (%d of %d, %d message(s) to replay)", n, m->maxpeers, g_room.nmsg);
     }
     if (m && m->running) {
@@ -986,7 +871,6 @@ static void mt_delete(void) {
     psp_ret(0);
 }
 
-/* (id, optlen, optdata) */
 static void mt_set_hello_opt(void) {
     matching *m = mt_get(psp_arg(0));
     if (!m) { psp_ret(ERR_ERROR); return; }
@@ -999,8 +883,6 @@ static void read_opt(uint32_t len, uint32_t data, uint8_t *out, uint32_t *n) {
     if (*n) psp_mem_read_block(out, data, *n);
 }
 
-/* (id, mac, optlen, optdata): a client asks the host to join; the host
- * accepts a client. */
 static void mt_select_target(void) {
     matching *m = mt_get(psp_arg(0));
     if (!m) { psp_ret(ERR_ERROR); return; }
@@ -1016,7 +898,7 @@ static void mt_select_target(void) {
         m->mb[k].state = MB_REQUESTED;
         const int g = g_join_gate ? g_join_gate(mac) : 1;
         if (g > 0) send_msg(mac, M_JOIN, m->port, 0, opt, n);
-        else {                                  /* held (asking), or turned down at the next poll */
+        else {
             m->join_held = 1;
             memcpy(m->join_mac, mac, 6);
             memcpy(m->join_opt, opt, n);
@@ -1027,7 +909,6 @@ static void mt_select_target(void) {
     psp_ret(0);
 }
 
-/* Held JOINs: sent once the gate opens; a closed gate is the host's REJECT. */
 static void joins_held(void) {
     for (int i = 0; i < MAX_MATCH; i++) {
         matching *m = &g_mt[i];
@@ -1047,7 +928,6 @@ static void joins_held(void) {
     }
 }
 
-/* (id, mac, optlen, optdata): withdraw a request, or turn a client down. */
 static void mt_cancel_target(void) {
     matching *m = mt_get(psp_arg(0));
     if (!m) { psp_ret(ERR_ERROR); return; }
@@ -1055,18 +935,17 @@ static void mt_cancel_target(void) {
     uint32_t n;
     get_mac(psp_arg(1), mac);
     read_opt(psp_arg(2), psp_arg(3), opt, &n);
-    if (m->join_held && !memcmp(m->join_mac, mac, 6)) m->join_held = 0;   /* never sent: nothing to withdraw */
+    if (m->join_held && !memcmp(m->join_mac, mac, 6)) m->join_held = 0;
     const int k = mt_member(m, mac, 0);
     if (k >= 0) {
         const int done = m->mb[k].state == MB_DONE;
         send_msg(mac, done ? M_LEFT : m->mode == MODE_HOST ? M_REJECT : M_CANCEL, m->port, 0, opt, n);
-        if (done && m->mode == MODE_HOST) room_record(M_LEFT, opt, n);   /* "the party starts" (PSP2i) */
+        if (done && m->mode == MODE_HOST) room_record(M_LEFT, opt, n);
         m->mb[k].state = MB_NONE;
     }
     psp_ret(0);
 }
 
-/* (id, mac, datalen, data) */
 static void mt_send_data(void) {
     matching *m = mt_get(psp_arg(0));
     if (!m) { psp_ret(ERR_ERROR); return; }
@@ -1101,7 +980,7 @@ static void mt_message(const uint8_t from[6], int kind, uint16_t port, const uin
                 mt_event(m, EV_JOIN, from, opt, optlen);
             }
             break;
-        case M_ACCEPT:                              /* the host took us: tell it we are in */
+        case M_ACCEPT:
             if ((k = mt_member(m, from, 1)) >= 0) {
                 m->mb[k].state = MB_DONE;
                 mt_event(m, EV_ACCEPT, from, opt, optlen);
@@ -1133,20 +1012,19 @@ static void mt_message(const uint8_t from[6], int kind, uint16_t port, const uin
     }
 }
 
-/* Players who left the link: their matching membership and streams end. */
 static void peers_check(void) {
     psp_adhoc_peer p[MAX_PEERS + 1];
     int n = peers(p);
     static psp_adhoc_peer was[MAX_PEERS];
     static int nwas;
-    for (int i = 0; i < nwas; i++) {                       /* gone since the last check */
+    for (int i = 0; i < nwas; i++) {
         int there = 0;
         for (int q = 0; q < n && !there; q++) there = !memcmp(p[q].mac, was[i].mac, 6);
         if (!there && g_room.active && g_late_member) g_late_member(was[i].mac, 0, NULL, 0);
     }
     memcpy(was, p, sizeof was[0] * (size_t)n);
     nwas = n;
-    self_mac(p[n].mac);                            /* streams to oneself never leave */
+    self_mac(p[n].mac);
     n++;
     for (int i = 0; i < MAX_MATCH; i++) {
         matching *m = &g_mt[i];
@@ -1167,8 +1045,6 @@ static void peers_check(void) {
     }
 }
 
-/* Every few seconds while streams are open: each one's ports, bytes each
- * way and bytes waiting unread -- which side a stalled exchange waits on. */
 static void ptp_status(void) {
     char line[1024];
     int n = 0, open = 0;
@@ -1183,8 +1059,6 @@ static void ptp_status(void) {
     if (open) adlog("streams:%s", line);
 }
 
-/* ---- the link: messages in, timers ----------------------------------------------------- */
-
 static void handle_msg(const uint8_t from[6], const uint8_t *buf, uint32_t n) {
     if (n < 5) return;
     const uint16_t p1 = (uint16_t)(buf[1] | buf[2] << 8), p2 = (uint16_t)(buf[3] | buf[4] << 8);
@@ -1196,7 +1070,7 @@ static void net_pump(void) {
     if (!g_link || g_link->state() != PSP_ADHOC_LINK_UP) { loop_clear(); return; }
     uint8_t from[6], buf[MSG_MAX];
     if (g_loop_head) {
-        loopmsg *m = g_loop_head;                  /* taken whole: handling may queue more */
+        loopmsg *m = g_loop_head;
         g_loop_head = g_loop_tail = NULL;
         self_mac(from);
         while (m) { loopmsg *n = m->next; handle_msg(from, m->d, m->n); free(m); m = n; }
@@ -1240,8 +1114,6 @@ static void adhoc_vblank(void) {
     deliver_events();
 }
 
-/* ---- registration ------------------------------------------------------------------------ */
-
 void psp_adhoc_reset(void) {
     for (int i = 0; i < MAX_PTP; i++) if (g_ptp[i].state) ptp_free(&g_ptp[i]);
     for (int i = 0; i < g_nev; i++) free(g_ev[i].opt);
@@ -1257,12 +1129,11 @@ void psp_adhoc_reset(void) {
     g_end_at = 0;
     memset(&g_room, 0, sizeof g_room);
     loop_clear();
-    g_scratch = 0;                      /* the guest heap is new after a reboot */
+    g_scratch = 0;
     g_scratch_pos = 0;
 }
 
 void psp_adhoc_register(void) {
-    /* names: pspsdk's library stubs; the Discover calls have none there */
     psp_hle_register(0x0C622081, "sceWlanDrv", "sceWlanGetEtherAddr", wlan_ether_addr);
     psp_hle_register(0xE1D621D7, "sceNetAdhoc", "sceNetAdhocInit", adhoc_init);
     psp_hle_register(0xA62C6F57, "sceNetAdhoc", "sceNetAdhocTerm", adhoc_term);

@@ -1,28 +1,4 @@
-/* psprecomp — sceGe_user: display-list execution.
- *
- * The GE is the PSP's GPU. It is not driven by function calls: user code builds
- * a **display list** — an array of 32-bit words, each an 8-bit command and 24
- * bits of argument — and hands the GE a pointer plus a *stall address*. The GE
- * consumes commands up to the stall, and the CPU moves the stall forward as it
- * writes more. That producer/consumer arrangement is the whole API.
- *
- * So `sceGu*` (the list-building library) is ordinary user code and gets
- * recompiled like anything else. Only list *execution* is emulated: this file
- * walks lists and follows their control flow; every state command and every
- * primitive goes to gpu.c, which holds the register file and rasterizes.
- *
- * Lists run synchronously, inside the call that enqueues them or moves their
- * stall address. Every way a game can observe progress -- ListSync, DrawSync,
- * the finish and signal callbacks -- then sees a completed list, which is
- * indistinguishable from a GE that happens to be fast.
- *
- * Or, once the host starts the GE thread (psp_ge_thread_start), lists run
- * there, alongside the game, as on the hardware: enqueueing or moving a
- * stall address only hands the work over, a sync waits until the GE thread
- * is idle, and the finish / signal callbacks are run on the game thread at
- * its next firmware call (psp_ge_poll). The host's renderer then lives on
- * that thread too (psp_ge_call runs host work there, in order with the lists).
- */
+
 
 #include "psprecomp/hle.h"
 #include "psprecomp/render.h"
@@ -56,8 +32,6 @@
 #define GE_OFFSET_ADDR  0x13
 #define GE_ORIGIN_ADDR  0x14
 
-/* SIGNAL behaviours (bits 16-23 of the SIGNAL argument), acted on by the END
- * that follows the SIGNAL. */
 #define SIG_SUSPEND  0x01
 #define SIG_CONTINUE 0x02
 #define SIG_PAUSE    0x03
@@ -82,6 +56,7 @@ uint64_t psp_gpu_pixels(void);
 void psp_gpu_dump_stats(FILE *out);
 uint32_t psp_gpu_vertex_bytes(uint32_t count);
 uint32_t psp_gpu_index_bytes(uint32_t count);
+void psp_gpu_set_overlay(uint32_t base, uint32_t len, const uint8_t *p);
 
 static const char *const PRIM_NAME[8] = {
     "points", "lines", "line-strip", "triangles",
@@ -90,10 +65,10 @@ static const char *const PRIM_NAME[8] = {
 
 typedef struct {
     uint32_t id;
-    uint32_t start;     /* where the list began */
-    uint32_t list;      /* current read pointer */
-    volatile uint32_t stall;   /* stop before this address; 0 means "no stall" (moved by the game) */
-    int      cbid;      /* callback set for FINISH / SIGNAL, or -1 */
+    uint32_t start;
+    uint32_t list;
+    volatile uint32_t stall;
+    int      cbid;
     uint32_t stack[GE_STACK];
     int      sp;
     int      used;
@@ -103,11 +78,20 @@ typedef struct {
 typedef struct { uint32_t signal_func, signal_arg, finish_func, finish_arg; int used; } ge_cb;
 
 static ge_queue g_queue[MAX_QUEUES];
+
+#define SNAP_MAX 0x100000u
+#define SNAP_MIN 0x10000u
+static uint8_t *g_snap[MAX_QUEUES];
+static uint32_t g_snap_cap[MAX_QUEUES];
+static uint32_t g_snap_len[MAX_QUEUES];
+typedef struct { uint32_t start, want; } snap_size;
+static snap_size g_sz[8];
+static unsigned g_sz_next;
+static const uint8_t *g_run_snap;
+static uint32_t g_run_base, g_run_len, g_run_max, g_run_over;
 static ge_cb    g_cb[MAX_CB];
 static uint32_t g_next_id;
 
-/* Address state shared by every list: BASE supplies the high bits, OFFSET
- * (or ORIGIN) a displacement, and VADDR/IADDR are resolved against both. */
 static uint32_t g_vaddr, g_iaddr, g_offset;
 
 static struct {
@@ -155,8 +139,6 @@ static uint32_t rel(uint32_t arg) {
     return (((psp_gpu_reg(GE_BASE) & 0x0F0000u) << 8) | (arg & 0xFFFFFFu)) + g_offset;
 }
 
-/* ---- the GE thread (psp_ge_thread_start) ----------------------------------- */
-
 #ifdef _WIN32
 typedef SRWLOCK            ge_lock;
 typedef CONDITION_VARIABLE ge_cond;
@@ -179,16 +161,15 @@ static pthread_t       g_worker;
 static int on_worker(void) { return pthread_equal(pthread_self(), g_worker); }
 #endif
 
-/* Jobs, in order: run the lists (RUN), or host work (psp_ge_call). */
 #define JOBS 64
-typedef struct { void (*fn)(void *); void *arg; } ge_job;   /* fn NULL: RUN */
+typedef struct { void (*fn)(void *); void *arg; } ge_job;
 static ge_job   g_job[JOBS];
-static unsigned g_job_head, g_job_tail;    /* taken / added (counters) */
+static unsigned g_job_head, g_job_tail;
 static int      g_threaded, g_worker_busy;
 static void   (*g_worker_init)(void);
 static uint64_t g_waits, g_wait_us, g_job_us;
+static unsigned g_jobs_done, g_pipe_mark;
 
-/* Callbacks the GE thread reached, for the game thread (psp_ge_poll). */
 #define PEND 64
 typedef struct { uint32_t func, value, arg; } ge_pend;
 static ge_pend  g_pend[PEND];
@@ -214,7 +195,6 @@ static void callback(const ge_queue *q, int finish, uint32_t value) {
     psp_sched_call_interrupt(func, value, arg);
 }
 
-/* The callbacks the GE thread reached, run on the game thread. */
 void psp_ge_poll(void) {
     if (!g_pend_any) return;
     for (;;) {
@@ -229,14 +209,13 @@ void psp_ge_poll(void) {
     }
 }
 
-static void push_job(void (*fn)(void *), void *arg) {   /* under the lock */
+static void push_job(void (*fn)(void *), void *arg) {
     while (g_job_tail - g_job_head >= JOBS) WAIT(g_idle_cv);
-    if (!fn && g_job_tail != g_job_head && !g_job[(g_job_tail - 1) % JOBS].fn) return;   /* a RUN is already queued */
+    if (!fn && g_job_tail != g_job_head && !g_job[(g_job_tail - 1) % JOBS].fn) return;
     g_job[g_job_tail++ % JOBS] = (ge_job){ fn, arg };
     WAKE(g_work_cv);
 }
 
-/* Until the GE thread has done everything handed to it. */
 void psp_ge_wait_idle(void) {
     if (!g_threaded || on_worker()) return;
     LOCK();
@@ -249,8 +228,6 @@ void psp_ge_wait_idle(void) {
     UNLOCK();
 }
 
-/* Host work on the GE thread, after what is queued: wait = 1 returns once it
- * ran. Without the thread (or on it) it runs here and now. */
 typedef struct { void (*fn)(void *); void *arg; volatile int done; } ge_sync;
 static void run_sync(void *p) {
     ge_sync *s = (ge_sync *)p;
@@ -280,18 +257,73 @@ void psp_ge_thread_report(FILE *out) {
             (unsigned long long)g_waits, (double)g_wait_us / 1000.0);
 }
 
-/* Walk a list until it ends, reaches its stall address, or exhausts a step
- * budget. The budget is not paranoia: a list whose JUMP forms a cycle is a
- * normal intermediate state while the CPU is still writing, and without a
- * bound a malformed or partially-written list hangs the host. */
 static uint64_t g_list_us, g_prim_us;
 uint64_t psp_ge_host_us(void)   { return g_list_us; }
 uint64_t psp_gpu_host_us(void)  { return g_prim_us; }
 
+static uint32_t snap_want(uint32_t start) {
+    for (unsigned i = 0; i < 8; i++) if (g_sz[i].start == start && g_sz[i].want) return g_sz[i].want;
+    return SNAP_MAX;
+}
+
+static void snap_learn(uint32_t start, uint32_t used) {
+    uint32_t want = (used * 2u + 0xFFFFu) & ~0xFFFFu;
+    if (want < SNAP_MIN) want = SNAP_MIN;
+    if (want > SNAP_MAX) want = SNAP_MAX;
+    LOCK();
+    snap_size *e = NULL;
+    for (unsigned i = 0; i < 8 && !e; i++) if (g_sz[i].start == start) e = &g_sz[i];
+    if (!e) { e = &g_sz[g_sz_next++ % 8]; e->start = start; e->want = 0; }
+    if (want > e->want) e->want = want;
+    UNLOCK();
+}
+
+static uint32_t snap_take(int slot, uint32_t start, uint32_t len) {
+    const uint8_t *src = NULL;
+    while (len >= 0x1000u && !(src = (const uint8_t *)psp_mem_ptr(start, len))) len /= 2;
+    if (!src) return 0;
+    if (g_snap_cap[slot] < len) {
+        uint8_t *p = (uint8_t *)realloc(g_snap[slot], len);
+        if (!p) return 0;
+        g_snap[slot] = p;
+        g_snap_cap[slot] = len;
+    }
+    memcpy(g_snap[slot], src, len);
+    return len;
+}
+
+static uint32_t list_word(uint32_t at) {
+    if (g_run_len) {
+        const uint32_t o = (at & PSP_ADDR_MASK) - g_run_base;
+        if (o <= g_run_len - 4u) {
+            if (o > g_run_max) g_run_max = o;
+            uint32_t w;
+            memcpy(&w, g_run_snap + o, 4);
+            return w;
+        }
+        if (o < SNAP_MAX && o > g_run_over) g_run_over = o;
+    }
+    return psp_read32(at);
+}
+
 static void run_list_inner(ge_queue *q);
 static void run_list(ge_queue *q) {
     uint64_t t0 = psp_sched_now_us();
+    const int slot = (int)(q - g_queue);
+    const uint32_t sl = g_threaded ? g_snap_len[slot] : 0;
+    if (sl) {
+        g_run_snap = g_snap[slot];
+        g_run_base = q->start & PSP_ADDR_MASK;
+        g_run_max = g_run_over = 0;
+        g_run_len = sl;
+        psp_gpu_set_overlay(g_run_base, sl, g_run_snap);
+    }
     run_list_inner(q);
+    if (sl) {
+        psp_gpu_set_overlay(0, 0, NULL);
+        g_run_len = 0;
+        snap_learn(q->start, (g_run_over > g_run_max ? g_run_over : g_run_max) + 4u);
+    }
     g_list_us += psp_sched_now_us() - t0;
 }
 
@@ -303,10 +335,10 @@ static void run_list_inner(ge_queue *q) {
     g_ge.lists++;
 
     while (budget--) {
-        if (q->stall && q->list == q->stall) return;   /* caught up to the CPU */
+        if (q->stall && q->list == q->stall) return;
 
         const uint32_t at = q->list;
-        uint32_t word = psp_read32(at);
+        uint32_t word = list_word(at);
         uint32_t cmd  = word >> 24;
         uint32_t arg  = word & 0x00FFFFFF;
         q->list += 4;
@@ -327,8 +359,7 @@ static void run_list_inner(ge_queue *q) {
             { uint64_t t1 = psp_sched_now_us();
               psp_gpu_prim(type, count, g_vaddr, g_iaddr);
               g_prim_us += psp_sched_now_us() - t1; }
-            /* The hardware leaves the vertex (or index) pointer just past
-             * what it consumed, so consecutive PRIMs continue the buffer. */
+
             if ((psp_gpu_reg(GE_VTYPE) >> 11) & 3) g_iaddr += psp_gpu_index_bytes(count);
             else                                    g_vaddr += psp_gpu_vertex_bytes(count);
             break;
@@ -338,9 +369,7 @@ static void run_list_inner(ge_queue *q) {
             q->list = rel(arg) & ~3u;
             break;
         case GE_BJUMP:
-            /* Conditional on the bounding-box test (BBOX), which is not
-             * evaluated: not taking it draws the enclosed geometry, the
-             * conservative direction. */
+
             break;
         case GE_CALL:
             if (q->sp < GE_STACK) q->stack[q->sp++] = q->list;
@@ -354,7 +383,7 @@ static void run_list_inner(ge_queue *q) {
             pending_signal = arg;
             have_signal = 1;
             g_ge.signals++;
-            continue;                                   /* keep have_signal for the END */
+            continue;
 
         case GE_FINISH:
             g_ge.finishes++;
@@ -363,7 +392,6 @@ static void run_list_inner(ge_queue *q) {
 
         case GE_END:
             if (have_signal) {
-                /* SIGNAL + END: the signal's behaviour decides what happens. */
                 const uint32_t beh = (pending_signal >> 16) & 0xFF;
                 const uint32_t target = (((pending_signal & 0xFFFF) << 16) | (arg & 0xFFFF)) & 0x0FFFFFFCu;
                 have_signal = 0;
@@ -389,7 +417,6 @@ static void run_list_inner(ge_queue *q) {
                 }
                 continue;
             }
-            /* A bare END (normally after FINISH) ends the list. */
             q->done = 1;
             return;
 
@@ -401,8 +428,7 @@ static void run_list_inner(ge_queue *q) {
 
         default:
             {
-                /* PSP2I_GE_MATRIX_FLIP=N: where in memory frame N's matrix
-                 * uploads come from (to find the code that built them). */
+
                 static long want = -2;
                 if (want == -2) { const char *e = getenv("PSP2I_GE_MATRIX_FLIP"); want = e ? atol(e) : -1; }
                 if (want >= 0 && psp_display_flips() == (uint64_t)want && cmd >= 0x3A && cmd <= 0x3F)
@@ -417,16 +443,12 @@ static void run_list_inner(ge_queue *q) {
     q->done = 1;
 }
 
-/* ---- the calls ----------------------------------------------------------- */
-
 static ge_queue *find_queue(uint32_t id) {
     for (int i = 0; i < MAX_QUEUES; i++)
         if (g_queue[i].used && g_queue[i].id == id) return &g_queue[i];
     return NULL;
 }
 
-/* The GE thread: every list that can go on, in the order they were queued,
- * until each has ended or caught up with its stall address. */
 static void run_queues(void) {
     for (;;) {
         LOCK();
@@ -452,12 +474,14 @@ static void worker_loop(void) {
         while (g_job_head == g_job_tail) { g_worker_busy = 0; WAKE(g_idle_cv); WAIT(g_work_cv); }
         const ge_job j = g_job[g_job_head++ % JOBS];
         g_worker_busy = 1;
-        WAKE(g_idle_cv);                           /* a slot is free */
+        WAKE(g_idle_cv);
         UNLOCK();
         const uint64_t t0 = psp_sched_now_us();
         if (j.fn) j.fn(j.arg); else run_queues();
         if (j.fn) g_job_us += psp_sched_now_us() - t0;
         LOCK();
+        g_jobs_done++;
+        WAKE(g_idle_cv);
     }
 }
 #ifdef _WIN32
@@ -466,9 +490,6 @@ static DWORD WINAPI worker_main(LPVOID p) { (void)p; worker_loop(); return 0; }
 static void *worker_main(void *p) { (void)p; worker_loop(); return NULL; }
 #endif
 
-/* Lists run on a host thread of their own from now on; `init` runs first on
- * it (the host's renderer makes its context current there). Returns 0 once
- * the thread has started. */
 int psp_ge_thread_start(void (*init)(void)) {
     if (g_threaded) return 0;
     g_worker_init = init;
@@ -489,24 +510,31 @@ int psp_ge_thread_start(void (*init)(void)) {
 }
 
 static void enqueue(int head) {
-    /* (list, stall, cbid, arg) */
-    /* A completed list has left the hardware queue, so its slot is free. Not
-     * reusing completed slots filled the queue after a handful of frames, and
-     * every list after that was refused -- the game kept rendering into lists
-     * that never ran. (A completed list's id stays findable until its slot is
-     * reused, so a late ListSync on it still reports completion.) */
+    const uint32_t start = psp_arg(0) & 0x0FFFFFFCu, stall = psp_arg(1) & 0x0FFFFFFCu;
+    const int32_t cbid = (int32_t)psp_arg(2);
     if (g_threaded) LOCK();
     ge_queue *q = NULL;
     for (int i = 0; i < MAX_QUEUES && !q; i++) if (!g_queue[i].used) q = &g_queue[i];
     for (int i = 0; i < MAX_QUEUES && !q; i++) if (g_queue[i].done) q = &g_queue[i];
     if (!q) { if (g_threaded) UNLOCK(); psp_ret(SCE_KERNEL_ERROR_NO_MEMORY); return; }
+    const int slot = (int)(q - g_queue);
+    uint32_t snap = 0;
+    if (g_threaded) {
+        q->used = 0;
+        g_snap_len[slot] = 0;
+        const uint32_t want = stall ? 0 : snap_want(start);
+        UNLOCK();
+        if (want) snap = snap_take(slot, start, want);
+        LOCK();
+    }
 
     memset(q, 0, sizeof *q);
     q->id    = g_next_id++;
-    q->start = q->list = psp_arg(0) & 0x0FFFFFFCu;
-    q->stall = psp_arg(1) & 0x0FFFFFFCu;
-    q->cbid  = (int32_t)psp_arg(2);
+    q->start = q->list = start;
+    q->stall = stall;
+    q->cbid  = cbid;
     q->used  = 1;
+    g_snap_len[slot] = snap;
     (void)head;
     const uint32_t id = q->id;
     if (g_threaded) { push_job(NULL, NULL); UNLOCK(); }
@@ -529,14 +557,12 @@ static void hle_ListUpdateStallAddr(void) {
     ge_queue *q = find_queue(psp_arg(0));
     if (!q) { psp_ret(0x80000100); return; }
     q->stall = psp_arg(1) & 0x0FFFFFFCu;
-    if (g_threaded) { LOCK(); push_job(NULL, NULL); UNLOCK(); }
-    else if (!q->done) run_list(q);     /* the new stall released more commands */
+    if (g_threaded) { LOCK(); g_snap_len[q - g_queue] = 0; push_job(NULL, NULL); UNLOCK(); }
+    else if (!q->done) run_list(q);
     psp_ge_poll();
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
-/* The CPU may now touch what the GE drew: everything handed over is done,
- * its callbacks have run, and VRAM is current (on the renderer's thread). */
 static void cpu_sync_job(void *p) { (void)p; psp_gpu_cpu_sync(); }
 static void sync_all(void) {
     psp_ge_wait_idle();
@@ -544,12 +570,9 @@ static void sync_all(void) {
     psp_ge_call(cpu_sync_job, NULL, 1);
 }
 
-/* Without the GE thread lists complete synchronously, so a sync never waits.
- * In query mode (1) the answer is "completed" (0) for a finished list and
- * "drawing" (2) for one still parked at its stall address. */
 static void hle_ListSync(void) {
     ge_queue *q = find_queue(psp_arg(0));
-    if (psp_arg(1) == 1) { psp_ge_poll(); psp_ret(q && !q->done ? 3 : 0); return; }   /* 3: stall reached */
+    if (psp_arg(1) == 1) { psp_ge_poll(); psp_ret(q && !q->done ? 3 : 0); return; }
     sync_all();
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
@@ -567,6 +590,26 @@ static void hle_DrawSync(void) {
         psp_ret(0);
         return;
     }
+    if (g_threaded) {
+        LOCK();
+        int copied = 1;
+        for (int i = 0; i < MAX_QUEUES; i++)
+            if (g_queue[i].used && !g_queue[i].done && !g_snap_len[i]) copied = 0;
+        if (!copied) { UNLOCK(); sync_all(); psp_ret(SCE_KERNEL_ERROR_OK); return; }
+        const unsigned mark = g_pipe_mark;
+        if ((int)(g_jobs_done - mark) < 0) {
+            const uint64_t t0 = psp_sched_now_us();
+            while ((int)(g_jobs_done - mark) < 0) WAIT(g_idle_cv);
+            g_waits++;
+            g_wait_us += psp_sched_now_us() - t0;
+        }
+        g_pipe_mark = g_job_tail;
+        UNLOCK();
+        psp_ge_poll();
+        psp_ge_call(cpu_sync_job, NULL, 0);
+        psp_ret(SCE_KERNEL_ERROR_OK);
+        return;
+    }
     sync_all();
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
@@ -574,7 +617,6 @@ static void hle_DrawSync(void) {
 static void hle_Break(void)    { psp_ret(SCE_KERNEL_ERROR_OK); }
 static void hle_Continue(void) { psp_ret(SCE_KERNEL_ERROR_OK); }
 
-/* (PspGeCallbackData *): signal func/arg, finish func/arg. Returns an id. */
 static void hle_SetCallback(void) {
     uint32_t d = psp_arg(0);
     for (int i = 0; i < MAX_CB; i++) {
@@ -597,7 +639,6 @@ static void hle_UnsetCallback(void) {
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
-/* eDRAM is the GPU-visible VRAM window: 2 MB at 0x04000000. */
 static void hle_EdramGetAddr(void) { psp_ret(PSP_VRAM_BASE); }
 static void hle_EdramGetSize(void) { psp_ret(PSP_VRAM_SIZE); }
 

@@ -1,11 +1,8 @@
-/* allegrexrecomp — Allegrex instruction decoder. See decode.h for the contract. */
 
 #include "decode.h"
 
 #include <stdio.h>
 #include <string.h>
-
-/* ---- field extraction ---------------------------------------------------- */
 
 #define OPCODE(w)  ((w) >> 26)
 #define RS_F(w)    (((w) >> 21) & 0x1F)
@@ -17,16 +14,10 @@
 #define SIMM16(w)  ((int32_t)(int16_t)((w) & 0xFFFF))
 #define IMM26(w)   ((w) & 0x03FFFFFF)
 
-/* VFPU register fields are 7 bits and overlap the integer fields. */
 #define VD_F(w)    ((w) & 0x7F)
 #define VS_F(w)    (((w) >> 8) & 0x7F)
 #define VT_F(w)    (((w) >> 16) & 0x7F)
-/* Vector width is split across two non-adjacent bits: 0..3 -> 1..4 lanes. */
 #define VSIZE(w)   (((((w) >> 7) & 1) | (((w) >> 14) & 2)) + 1)
-
-/* ---- mnemonic / format table --------------------------------------------- */
-/* Designated initialisers so this table cannot drift out of sync with the enum
- * if someone inserts an op in the middle. */
 
 typedef struct { const char *name; a_fmt fmt; } a_opinfo;
 
@@ -110,7 +101,6 @@ static const a_opinfo OPINFO[A_OP_COUNT] = {
 
     [A_EXT]      = { "ext",      F_RT_RS_POS_SZ },
     [A_INS]      = { "ins",      F_RT_RS_POS_SZ },
-    /* The BSHFL group reads rt and writes rd — not rs, which is unused. */
     [A_WSBH]     = { "wsbh",     F_RD_RT },
     [A_WSBW]     = { "wsbw",     F_RD_RT },
     [A_SEB]      = { "seb",      F_RD_RT },
@@ -270,8 +260,6 @@ const char *a_mnemonic(a_op op) {
     return OPINFO[op].name;
 }
 
-/* ---- helpers ------------------------------------------------------------- */
-
 static void set_branch(a_insn *in, uint32_t addr, int likely) {
     in->target        = addr + 4 + (uint32_t)(SIMM16(in->raw) << 2);
     in->has_target    = 1;
@@ -281,7 +269,6 @@ static void set_branch(a_insn *in, uint32_t addr, int likely) {
 }
 
 static void set_jump(a_insn *in, uint32_t addr) {
-    /* The upper 4 bits come from the *delay slot's* address, not the jump's. */
     in->target        = ((addr + 4) & 0xF0000000u) | (IMM26(in->raw) << 2);
     in->has_target    = 1;
     in->is_jump       = 1;
@@ -289,13 +276,10 @@ static void set_jump(a_insn *in, uint32_t addr) {
     in->ends_block    = 1;
 }
 
-/* ---- decode -------------------------------------------------------------- */
-
 static a_op decode_special(uint32_t w, uint32_t addr, a_insn *in) {
     switch (FUNCT(w)) {
     case 0x00:
-        /* sll $zero,$zero,0 is the canonical nop; keep it distinct so the
-         * emitter can drop it instead of emitting a dead statement. */
+
         return (w == 0) ? A_NOP : A_SLL;
     case 0x02: return (RS_F(w) == 1) ? A_ROTR : A_SRL;
     case 0x03: return A_SRA;
@@ -318,7 +302,7 @@ static a_op decode_special(uint32_t w, uint32_t addr, a_insn *in) {
     case 0x11: return A_MTHI;
     case 0x12: return A_MFLO;
     case 0x13: return A_MTLO;
-    case 0x16: return A_CLZ;   /* Allegrex puts these in SPECIAL, not SPECIAL2 */
+    case 0x16: return A_CLZ;
     case 0x17: return A_CLO;
     case 0x18: return A_MULT;
     case 0x19: return A_MULTU;
@@ -336,8 +320,8 @@ static a_op decode_special(uint32_t w, uint32_t addr, a_insn *in) {
     case 0x27: return A_NOR;
     case 0x2A: return A_SLT;
     case 0x2B: return A_SLTU;
-    case 0x2C: return A_MAX;   /* Allegrex extension */
-    case 0x2D: return A_MIN;   /* Allegrex extension */
+    case 0x2C: return A_MAX;
+    case 0x2D: return A_MIN;
     case 0x2E: return A_MSUB;
     case 0x2F: return A_MSUBU;
     default:   return A_INVALID;
@@ -362,12 +346,12 @@ static a_op decode_special3(uint32_t w) {
     switch (FUNCT(w)) {
     case 0x00: return A_EXT;
     case 0x04: return A_INS;
-    case 0x20:                       /* BSHFL group, selected by the sa field */
+    case 0x20:
         switch (SA_F(w)) {
         case 0x02: return A_WSBH;
-        case 0x03: return A_WSBW;    /* Allegrex extension */
+        case 0x03: return A_WSBW;
         case 0x10: return A_SEB;
-        case 0x14: return A_BITREV;  /* Allegrex extension */
+        case 0x14: return A_BITREV;
         case 0x18: return A_SEH;
         default:   return A_INVALID;
         }
@@ -381,7 +365,7 @@ static a_op decode_cop0(uint32_t w) {
     case 0x02: return A_CFC0;
     case 0x04: return A_MTC0;
     case 0x06: return A_CTC0;
-    case 0x0B: return (RT_F(w) & 1) ? A_MTIC : A_MFIC;  /* Allegrex */
+    case 0x0B: return (RT_F(w) & 1) ? A_MTIC : A_MFIC;
     case 0x10: return (FUNCT(w) == 0x18) ? A_ERET : A_INVALID;
     default:   return A_INVALID;
     }
@@ -393,15 +377,15 @@ static a_op decode_cop1(uint32_t w, uint32_t addr, a_insn *in) {
     case 0x02: return A_CFC1;
     case 0x04: return A_MTC1;
     case 0x06: return A_CTC1;
-    case 0x08:                                  /* BC1 — branch on FP cond */
+    case 0x08:
         switch (RT_F(w) & 3) {
         case 0: set_branch(in, addr, 0); return A_BC1F;
         case 1: set_branch(in, addr, 0); return A_BC1T;
         case 2: set_branch(in, addr, 1); return A_BC1FL;
         default:set_branch(in, addr, 1); return A_BC1TL;
         }
-    case 0x10:                                  /* .s format */
-        if ((FUNCT(w) & 0x30) == 0x30) {        /* c.cond.s */
+    case 0x10:
+        if ((FUNCT(w) & 0x30) == 0x30) {
             in->fcond = FUNCT(w) & 0xF;
             return A_C_COND_S;
         }
@@ -421,26 +405,20 @@ static a_op decode_cop1(uint32_t w, uint32_t addr, a_insn *in) {
         case 0x24: return A_CVT_W_S;
         default:   return A_INVALID;
         }
-    case 0x14:                                  /* .w format */
+    case 0x14:
         return (FUNCT(w) == 0x20) ? A_CVT_S_W : A_INVALID;
     default:   return A_INVALID;
     }
 }
 
-/* COP2 on Allegrex is the VFPU control space: scalar moves between the integer
- * file and the vector file, plus branches on the VFPU condition codes. */
 static a_op decode_cop2(uint32_t w, uint32_t addr, a_insn *in) {
-    /* Sub-opcode is the rs field. An earlier revision had mfv at 0 and mtv at
-     * 4, which are mfc2 and mtc2 — the *integer* moves. The vector moves are 3
-     * and 7. Confirmed against this module: the only values that occur are 3,
-     * 7 and 8 (mfv, mtv, and the branch group), which is exactly what a game
-     * shuttling values between the integer and vector files would use. */
+
     switch (RS_F(w)) {
-    case 0x00: return A_MFC1;    /* mfc2: integer move, no vector register */
-    case 0x02: return A_CFC1;    /* cfc2 */
+    case 0x00: return A_MFC1;
+    case 0x02: return A_CFC1;
     case 0x03: return A_MFV;
-    case 0x04: return A_MTC1;    /* mtc2 */
-    case 0x06: return A_CTC1;    /* ctc2 */
+    case 0x04: return A_MTC1;
+    case 0x06: return A_CTC1;
     case 0x07: return A_MTV;
     case 0x08:
         switch (RT_F(w) & 3) {
@@ -463,7 +441,7 @@ int a_decode(uint32_t word, uint32_t addr, a_insn *out) {
     in.rt = (uint8_t)RT_F(word);
     in.rd = (uint8_t)RD_F(word);
     in.sa = (uint8_t)SA_F(word);
-    in.fs = (uint8_t)RD_F(word);   /* COP1 fs sits where rd does */
+    in.fs = (uint8_t)RD_F(word);
     in.ft = (uint8_t)RT_F(word);
     in.fd = (uint8_t)SA_F(word);
     in.vd = (uint8_t)VD_F(word);
@@ -523,45 +501,32 @@ int a_decode(uint32_t word, uint32_t addr, a_insn *out) {
     case 0x38: op = A_SC;  break;
     case 0x39: op = A_SWC1; break;
 
-    /* VFPU load/store — these use the 7-bit vt field and a 16-byte-aligned
-     * offset for the quad forms. */
     case 0x32: op = A_LV_S; break;
     case 0x36: op = A_LV_Q; break;
     case 0x3A: op = A_SV_S; break;
     case 0x3E: op = A_SV_Q; break;
 
-    /* VFPU arithmetic families. Sub-opcode lives in bits 25..23. */
     case 0x18:
         switch ((word >> 23) & 7) {
         case 0: op = A_VADD; break;
         case 1: op = A_VSUB; break;
-        /* vdiv is sub-opcode 4, not 7. An earlier revision had it at 7, which
-         * both mis-decoded two real instructions and left actual vdiv falling
-         * through as unknown. Corrected against the published encoding. */
+
         case 4: op = A_VDIV; break;
         default: op = A_VFPU_UNKNOWN; break;
         }
         break;
 
-    /* VFPU5: the operand-prefix instructions, plus the immediate loads.
-     * Sub-opcode is bits 25..23; each prefix occupies two values. */
     case 0x37:
         switch ((word >> 23) & 7) {
         case 0: case 1: op = A_VPFXS; break;
         case 2: case 3: op = A_VPFXT; break;
         case 4: case 5: op = A_VPFXD; break;
-        /* Immediate loads. Bit 23 picks the format: viim takes a signed 16-bit
-         * integer, vfim a half-precision float. Both write a single lane. */
+
         case 6: op = A_VIIM; break;
         case 7: op = A_VFIM; break;
         default: op = A_VFPU_UNKNOWN; break;
         }
-        /* These set `in`, not `out`: `*out = in` at the end overwrites `out`,
-         * and writing `out` here left viim/vfim targeting the register named
-         * by the immediate's low seven bits. That scattered every matrix
-         * constant the game built this way -- PSP2i's character creation
-         * uploaded a projection with its diagonal in row 0 and a world matrix
-         * full of infinities, so all of its 3D geometry collapsed to one row. */
+
         in.vd = (uint8_t)((word >> 16) & 0x7F);
         in.vsize = 1;
         break;
@@ -588,21 +553,9 @@ int a_decode(uint32_t word, uint32_t addr, a_insn *out) {
         }
         break;
 
-    /* The rest of the VFPU encoding space. We recognise it *as* VFPU so the
-     * emitter refuses loudly rather than emitting silently-wrong code, and so
-     * coverage reports tell us how much of a game actually needs it. */
-    /* The rest of the VFPU encoding space. 0x34 (VFPU4: vmov/vabs/vrcp/vsin/
-     * vcos/vf2i/vi2f/vcmov and friends) and 0x3C (VFPU6: vmmul, vtfm2/3/4,
-     * vmscl, vrot) are mapped but not yet implemented — see docs/VFPU.md.
-     * Recognised as VFPU so they refuse loudly instead of decoding as
-     * something else. */
-    /* VFPU4 group. Two levels: rs (25..21) picks the sub-table, rt (20..16)
-     * picks the operation within it. Confirmed against a real module -- every
-     * rs value observed there falls inside this map with nothing left over,
-     * which is what distinguishes the right field from a plausible one. */
     case 0x34:
         switch (RS_F(word)) {
-        case 0x00:                                  /* VFPU4: unary ops */
+        case 0x00:
             switch (RT_F(word)) {
             case 0x00: op = A_VMOV;   break;
             case 0x01: op = A_VABS;   break;
@@ -626,10 +579,10 @@ int a_decode(uint32_t word, uint32_t addr, a_insn *out) {
             default:   op = A_VFPU_UNKNOWN; break;
             }
             break;
-        case 0x01:                                  /* VFPU7: packing conversions */
+        case 0x01:
             op = RT_F(word) >= 0x18 ? A_VFPU7 : A_VFPU_UNKNOWN;
             break;
-        case 0x02:                                  /* VFPU9 */
+        case 0x02:
             switch (RT_F(word)) {
             case 0x02: case 0x03: case 0x04: case 0x05:
             case 0x06: case 0x07: case 0x0A:
@@ -644,15 +597,11 @@ int a_decode(uint32_t word, uint32_t addr, a_insn *out) {
         case 0x13: op = A_VF2ID; break;
         case 0x14: op = A_VI2F;  break;
         case 0x15: op = A_VCMOV; break;
-        /* VFPU7 (rs=1) and VFPU9 (rs=2) are the conversion and shuffle
-         * tables; mapped but not broken out yet. */
+
         default:   op = A_VFPU_UNKNOWN; break;
         }
         break;
 
-    /* VFPU6: the matrix unit. rs selects, and the multiply/transform entries
-     * occupy four consecutive values each (the low two bits carry part of the
-     * operand encoding). */
     case 0x3C:
         switch (RS_F(word) & 0x1C) {
         case 0x00: op = A_VMMUL; break;
@@ -663,7 +612,7 @@ int a_decode(uint32_t word, uint32_t addr, a_insn *out) {
         case 0x14: op = A_VCRSP; break;
         case 0x1C:
             if (RS_F(word) == 0x1D) { op = A_VROT; break; }
-            switch ((word >> 16) & 0xF) {   /* VFPUMatrix1 */
+            switch ((word >> 16) & 0xF) {
             case 0x0: op = A_VMMOV;  break;
             case 0x3: op = A_VMIDT;  break;
             case 0x6: op = A_VMZERO; break;
@@ -675,8 +624,6 @@ int a_decode(uint32_t word, uint32_t addr, a_insn *out) {
         }
         break;
 
-    /* vnop / vsync / vflush: VFPU pipeline control, no architectural effect
-     * on a machine that executes one instruction at a time. */
     case 0x3F:
         op = (word == 0xFFFF0000u || word == 0xFFFF0320u || word == 0xFFFF040Du)
            ? A_SYNC : A_VFPU_UNKNOWN;
@@ -695,24 +642,11 @@ int a_decode(uint32_t word, uint32_t addr, a_insn *out) {
     in.op  = op;
     in.fmt = (op > A_INVALID && op < A_OP_COUNT) ? OPINFO[op].fmt : F_UNKNOWN;
 
-    /* VFPU load/store register numbers do not live in bits 22..16. Bits 25..21
-     * are the base GPR as for any load; the vector register's low five bits
-     * are 20..16 and its high bits are borrowed from the offset, which is
-     * word- (or quad-) aligned and so has them spare:
-     *
-     *     lv.s / sv.s   vt = bits 20..16 | (imm & 3) << 5
-     *     lv.q / sv.q   vt = bits 20..16 | (imm & 1) << 5
-     *
-     * Reading 22..16 instead mixes the base register into the vector
-     * register -- every access relative to $sp (29 = 0b11101) lands 32
-     * registers away -- while dropping the true high bits. */
     if (op == A_LV_S || op == A_SV_S)
         in.vt = (uint8_t)(((word >> 16) & 0x1F) | ((word & 3) << 5));
     else if (op == A_LV_Q || op == A_SV_Q)
         in.vt = (uint8_t)(((word >> 16) & 0x1F) | ((word & 1) << 5));
 
-    /* Immediate: signed for the arithmetic forms and every memory offset,
-     * zero-extended for the logical forms. */
     switch (op) {
     case A_ANDI: case A_ORI: case A_XORI: case A_LUI:
         in.imm = (int32_t)IMM16(word);
@@ -725,8 +659,6 @@ int a_decode(uint32_t word, uint32_t addr, a_insn *out) {
     *out = in;
     return op != A_INVALID;
 }
-
-/* ---- formatting ---------------------------------------------------------- */
 
 static const char *const FP_CONDS[16] = {
     "f","un","eq","ueq","olt","ult","ole","ule",

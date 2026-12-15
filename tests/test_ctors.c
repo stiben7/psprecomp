@@ -1,11 +1,4 @@
-/* Static-constructor discovery and execution.
- *
- * The table is built by hand here rather than taken from a module: the point
- * is to pin the shape the search accepts and, more importantly, the shapes it
- * must reject. A vtable is a run of code pointers too, and mistaking one for a
- * constructor table would call arbitrary methods with no arguments during
- * start-up — a failure that would look like anything except its cause.
- */
+
 
 #include "psprecomp/ctors.h"
 #include "psprecomp/mem.h"
@@ -37,7 +30,7 @@ static void ctor_c(void) { g_ran |= 4; }
 
 static void write_table(uint32_t at, const uint32_t *v, int n) {
     for (int i = 0; i < n; i++) psp_write32(at + (uint32_t)i * 4, v[i]);
-    psp_write32(at + (uint32_t)n * 4, 0);        /* terminator */
+    psp_write32(at + (uint32_t)n * 4, 0);
 }
 
 static void test_find(void) {
@@ -52,13 +45,10 @@ static void test_find(void) {
     CHECK(count == 3, "entry count: %d", count);
 }
 
-/* A run that is not null-terminated is not a constructor table. Vtables are
- * usually followed by more data, and accepting one would be worse than
- * finding nothing. */
 static void test_rejects_unterminated(void) {
     const uint32_t t[] = { 0x08001000u, 0x08002000u };
     write_table(DATA + 0x200, t, 2);
-    psp_write32(DATA + 0x208, 0xDEADBEEFu);      /* overwrite the terminator */
+    psp_write32(DATA + 0x208, 0xDEADBEEFu);
 
     uint32_t addr = 0;
     int count = 0;
@@ -67,8 +57,6 @@ static void test_rejects_unterminated(void) {
           "an unterminated run must not be accepted");
 }
 
-/* One pointer followed by zero is far too weak a signal — it occurs all over
- * ordinary data. */
 static void test_rejects_single(void) {
     psp_write32(DATA + 0x300, 0x08001000u);
     psp_write32(DATA + 0x304, 0);
@@ -80,7 +68,6 @@ static void test_rejects_single(void) {
           "a single pointer must not be accepted as a table");
 }
 
-/* Pointers outside the code range are data, however plausible they look. */
 static void test_rejects_data_pointers(void) {
     const uint32_t t[] = { 0x08900000u, 0x08900100u, 0x08900200u };
     write_table(DATA + 0x400, t, 3);
@@ -106,7 +93,6 @@ static void test_run(void) {
     CHECK(g_ran == 7, "all three should have run, got mask %d", g_ran);
 }
 
-/* An empty table is legitimate: a module with no global constructors. */
 static void test_run_empty(void) {
     psp_write32(DATA + 0x600, 0);
     CHECK(psp_ctors_run(DATA + 0x600) == 0, "an empty table runs nothing");

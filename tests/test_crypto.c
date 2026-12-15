@@ -1,10 +1,4 @@
-/* Crypto tests — published standard vectors only.
- *
- * The save cipher (src/hle/chnnlsv.c) stands on these, so they are checked
- * against the primary sources rather than against another implementation:
- * FIPS-197 for the AES block cipher, NIST SP 800-38A for CBC mode. No PSP key
- * material and no game data is involved.
- */
+
 
 #include "crypto/aes.h"
 
@@ -23,7 +17,6 @@ static int failures;
         }                                                      \
     } while (0)
 
-/* Parse a hex string into bytes. Returns the byte count. */
 static size_t unhex(const char *hex, uint8_t *out, size_t max) {
     size_t n = 0;
     for (const char *p = hex; p[0] && p[1] && n < max; p += 2) {
@@ -39,7 +32,6 @@ static void hexdump(const uint8_t *b, size_t n, char *out) {
     out[n * 2] = '\0';
 }
 
-/* Compare `got` against an expected hex string, reporting both on mismatch. */
 static void expect(const uint8_t *got, size_t n, const char *want_hex, const char *label) {
     uint8_t want[64];
     size_t wn = unhex(want_hex, want, sizeof want);
@@ -51,10 +43,7 @@ static void expect(const uint8_t *got, size_t n, const char *want_hex, const cha
     }
 }
 
-/* ---- FIPS-197 Appendix C: the block cipher ------------------------------- */
-
 static void test_fips197(void) {
-    /* All three key sizes share the same plaintext in Appendix C. */
     const char *PT = "00112233445566778899aabbccddeeff";
     uint8_t pt[16], key[32], out[16];
     unhex(PT, pt, sizeof pt);
@@ -76,21 +65,14 @@ static void test_fips197(void) {
         aes_encrypt_block(&ctx, pt, out);
         expect(out, 16, V[i].ct, V[i].label);
 
-        /* Decryption must invert it exactly — a broken InvMixColumns still
-         * round-trips if encryption is equally broken, so the ciphertext
-         * check above is what actually pins correctness. This pins the
-         * inverse path independently. */
         uint8_t back[16];
         aes_decrypt_block(&ctx, out, back);
         CHECK(memcmp(back, pt, 16) == 0, "%s: decrypt inverts encrypt", V[i].label);
     }
 
-    /* Reject a nonsense key size rather than silently doing something. */
     aes_ctx ctx;
     CHECK(aes_init(&ctx, key, 64) != 0, "aes_init rejects a 64-bit key");
 }
-
-/* ---- NIST SP 800-38A section F.2: CBC mode ------------------------------- */
 
 static void test_cbc(void) {
     uint8_t key[16], iv[16], pt[64], ct[64], out[64];
@@ -123,8 +105,6 @@ static void test_cbc(void) {
                     "f69f2445df4f9b17ad2b417be66c3710",
            "SP 800-38A F.2.2 CBC-AES128 decrypt");
 
-    /* In-place operation: the save cipher decrypts buffers in place, and a naive
-     * CBC implementation corrupts the chain when in == out. */
     memcpy(out, ct, 64);
     aes_cbc_decrypt(&ctx, iv, out, out, 64);
     expect(out, 64, "6bc1bee22e409f96e93d7e117393172a"
@@ -133,7 +113,6 @@ static void test_cbc(void) {
                     "f69f2445df4f9b17ad2b417be66c3710",
            "CBC decrypt in place");
 
-    /* A zero IV is what the save cipher uses; make sure the degenerate case works. */
     uint8_t zero_iv[16] = { 0 };
     aes_cbc_encrypt(&ctx, zero_iv, pt, out, 16);
     aes_cbc_decrypt(&ctx, zero_iv, out, out, 16);

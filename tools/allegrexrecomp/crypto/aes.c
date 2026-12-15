@@ -1,10 +1,7 @@
-/* AES-128/192/256. See aes.h for why the S-box is derived rather than pasted. */
 
 #include "aes.h"
 
 #include <string.h>
-
-/* ---- GF(2^8) arithmetic, modulus 0x11B ----------------------------------- */
 
 static uint8_t gmul(uint8_t a, uint8_t b) {
     uint8_t p = 0;
@@ -12,13 +9,11 @@ static uint8_t gmul(uint8_t a, uint8_t b) {
         if (b & 1) p ^= a;
         uint8_t hi = a & 0x80;
         a <<= 1;
-        if (hi) a ^= 0x1B;      /* reduce by the AES polynomial */
+        if (hi) a ^= 0x1B;
         b >>= 1;
     }
     return p;
 }
-
-/* ---- S-box, derived at first use ----------------------------------------- */
 
 static uint8_t SBOX[256];
 static uint8_t INV_SBOX[256];
@@ -31,10 +26,8 @@ static uint8_t rotl8(uint8_t x, int n) {
 static void build_tables(void) {
     if (tables_ready) return;
 
-    /* Multiplicative inverse by exhaustive search. 64K operations, once, at
-     * startup — and unambiguously correct, which a transcribed table is not. */
     uint8_t inv[256];
-    inv[0] = 0;                     /* 0 has no inverse; AES defines it as 0 */
+    inv[0] = 0;
     for (int a = 1; a < 256; a++) {
         for (int b = 1; b < 256; b++) {
             if (gmul((uint8_t)a, (uint8_t)b) == 1) { inv[a] = (uint8_t)b; break; }
@@ -49,8 +42,6 @@ static void build_tables(void) {
     }
     tables_ready = 1;
 }
-
-/* ---- key expansion (FIPS-197 section 5.2) -------------------------------- */
 
 static uint32_t sub_word(uint32_t w) {
     return ((uint32_t)SBOX[(w >> 24) & 0xFF] << 24) |
@@ -90,7 +81,6 @@ int aes_init(aes_ctx *ctx, const uint8_t *key, int key_bits) {
         uint32_t temp = w[i - 1];
         if (i % nk == 0) {
             temp = sub_word(rot_word(temp)) ^ ((uint32_t)rcon << 24);
-            /* rcon advances in GF(2^8): 01 02 04 08 10 20 40 80 1B 36 ... */
             rcon = gmul(rcon, 2);
         } else if (nk > 6 && i % nk == 4) {
             temp = sub_word(temp);
@@ -99,12 +89,6 @@ int aes_init(aes_ctx *ctx, const uint8_t *key, int key_bits) {
     }
     return 0;
 }
-
-/* ---- the state -----------------------------------------------------------
- * State bytes are held in the same order as the input block: byte i is row
- * i%4, column i/4. That keeps load/store trivial and confines the row/column
- * distinction to ShiftRows and MixColumns, which are the only two steps that
- * care. */
 
 static void add_round_key(uint8_t s[16], const uint32_t *rk) {
     for (int c = 0; c < 4; c++) {
@@ -119,7 +103,6 @@ static void add_round_key(uint8_t s[16], const uint32_t *rk) {
 static void sub_bytes(uint8_t s[16])     { for (int i = 0; i < 16; i++) s[i] = SBOX[s[i]]; }
 static void inv_sub_bytes(uint8_t s[16]) { for (int i = 0; i < 16; i++) s[i] = INV_SBOX[s[i]]; }
 
-/* Row r rotates left by r. */
 static void shift_rows(uint8_t s[16]) {
     uint8_t t[16];
     memcpy(t, s, 16);
@@ -158,8 +141,6 @@ static void inv_mix_columns(uint8_t s[16]) {
     }
 }
 
-/* ---- block cipher -------------------------------------------------------- */
-
 void aes_encrypt_block(const aes_ctx *ctx, const uint8_t in[16], uint8_t out[16]) {
     uint8_t s[16];
     memcpy(s, in, 16);
@@ -171,7 +152,6 @@ void aes_encrypt_block(const aes_ctx *ctx, const uint8_t in[16], uint8_t out[16]
         mix_columns(s);
         add_round_key(s, ctx->rk + 4 * r);
     }
-    /* Final round omits MixColumns. */
     sub_bytes(s);
     shift_rows(s);
     add_round_key(s, ctx->rk + 4 * ctx->rounds);
@@ -197,8 +177,6 @@ void aes_decrypt_block(const aes_ctx *ctx, const uint8_t in[16], uint8_t out[16]
     memcpy(out, s, 16);
 }
 
-/* ---- CBC ----------------------------------------------------------------- */
-
 void aes_cbc_encrypt(const aes_ctx *ctx, const uint8_t iv[16],
                      const uint8_t *in, uint8_t *out, size_t len) {
     uint8_t chain[16];
@@ -217,7 +195,6 @@ void aes_cbc_decrypt(const aes_ctx *ctx, const uint8_t iv[16],
     memcpy(chain, iv, 16);
 
     for (size_t off = 0; off + 16 <= len; off += 16) {
-        /* Save the ciphertext before writing, so in==out works in place. */
         memcpy(next, in + off, 16);
         aes_decrypt_block(ctx, next, plain);
         for (int i = 0; i < 16; i++) plain[i] ^= chain[i];

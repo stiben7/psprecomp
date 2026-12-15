@@ -1,12 +1,5 @@
-/* psprecomp -- the PSP's save-data cipher (sceChnnlsv). See
- * include/psprecomp/chnnlsv.h.
- *
- * This file is written from uOFW's reimplementation of sceChnnlsv
- * (https://github.com/uofw/uofw, src/kd/chnnlsv/chnnlsv.c, commit
- * 28306bb5bd4f): the same functions, contexts, modes, scramble codes and
- * KIRK calls, restated for the host (no kernel semaphores or K1 checks; the
- * KIRK engine emulated below). uOFW credits Hykem for most of the
- * information. uOFW's licence, which applies to the parts derived from it:
+/*
+ * Portions derived from uOFW (https://github.com/uofw/uofw):
  *
  *   Copyright (c) 2011, 2012 The uOFW team
  *
@@ -28,15 +21,7 @@
  *   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
  *   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
  *   SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
- *
- * The KIRK commands, as uOFW's calls use them (sceUtilsBufferCopyWithRange
- * with the buffer as input and output): a 20-byte header -- u32 mode (4
- * encrypt, 5 decrypt), 0, 0, the scramble code (the key slot), the data
- * length -- then the data. Command 4 encrypts the data with AES-128-CBC
- * (zero IV) under the slot's key and leaves it after the header; command 7
- * decrypts it and puts the plain data at the start of the buffer; 5 and 8
- * do the same with the console's own key (slot 256); 14 writes 20 random
- * bytes. AES is the toolkit's own (tools/allegrexrecomp/crypto/aes.c). */
+ */
 
 #include "psprecomp/chnnlsv.h"
 #include "crypto/aes.h"
@@ -56,8 +41,6 @@
 static psp_chnnlsv_keys g_keys;
 static int g_ready;
 
-/* uOFW's g_chnnlsv: kirk_buf1 (the 20-byte KIRK header) directly followed by
- * kirk_buf2 (the data), and kirk_buf3 followed by kirk_buf4. */
 static uint8_t g_buf12[0x14 + 0x82C];
 static uint8_t g_buf34[0x14 + 0x800];
 #define KIRK_BUF1 g_buf12
@@ -67,8 +50,6 @@ static uint8_t g_buf34[0x14 + 0x800];
 
 static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static void wr32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
-
-/* ---- the KIRK engine (the commands chnnlsv uses) ------------------------------------- */
 
 static void host_random(uint8_t *out, uint32_t len) {
     if (g_keys.random) { g_keys.random(out, len); return; }
@@ -96,18 +77,17 @@ static int kirk_cbc(int encrypt, uint32_t slot, uint8_t *data, uint32_t len) {
     return 0;
 }
 
-/* sceUtilsBufferCopyWithRange(buf, size + 20, buf, size + 20, cmd) */
 static int kirk(uint8_t *buf, int cmd) {
     if (cmd == 14) { host_random(buf, 20); return 0; }
     const uint32_t slot = rd32(buf + 12), len = rd32(buf + 16);
     switch (cmd) {
     case 4: case 5:
         if (kirk_cbc(1, slot, buf + 20, len) != 0) return -1;
-        wr32(buf, 5);                                   /* now a decryptable block */
+        wr32(buf, 5);
         return 0;
     case 7: case 8:
         if (kirk_cbc(0, slot, buf + 20, len) != 0) return -1;
-        memmove(buf, buf + 20, len);                    /* plain data at the start */
+        memmove(buf, buf + 20, len);
         return 0;
     default:
         return -1;
@@ -117,14 +97,12 @@ static int kirk(uint8_t *buf, int cmd) {
 static void header(uint8_t *buf, uint32_t mode, uint32_t slot, uint32_t size) {
     wr32(buf, mode); wr32(buf + 4, 0); wr32(buf + 8, 0); wr32(buf + 12, slot); wr32(buf + 16, size);
 }
-/* uOFW _kirk4 / _kirk7 / _kirk5 / _kirk8 / _kirk14 */
 static int kirk4(uint8_t *buf, uint32_t size, uint32_t code) { header(buf, 4, code, size); return kirk(buf, 4) ? (int)PSP_CHNNLSV_ERROR_KIRK_IV_ERROR : 0; }
 static int kirk7(uint8_t *buf, uint32_t size, uint32_t code) { header(buf, 5, code, size); return kirk(buf, 7) ? (int)PSP_CHNNLSV_ERROR_KIRK_IV_ERROR : 0; }
 static int kirk5(uint8_t *buf, uint32_t size) { header(buf, 4, 256, size); return kirk(buf, 5) ? (int)PSP_CHNNLSV_ERROR_KIRK_IV_FUSE_ERROR : 0; }
 static int kirk8(uint8_t *buf, uint32_t size) { header(buf, 5, 256, size); return kirk(buf, 8) ? (int)PSP_CHNNLSV_ERROR_KIRK_IV_FUSE_ERROR : 0; }
 static int kirk14(uint8_t *buf) { return kirk(buf, 14) ? (int)PSP_CHNNLSV_ERROR_KIRK_14_ERROR : 0; }
 
-/* uOFW _kirk4Xor: data XORed into the first block, encrypt, the last block back to data */
 static int kirk4_xor(uint8_t *buf, uint32_t size, uint8_t data[16], uint32_t code) {
     for (int i = 0; i < 16; i++) buf[20 + i] ^= data[i];
     const int ret = kirk4(buf, size, code);
@@ -132,8 +110,6 @@ static int kirk4_xor(uint8_t *buf, uint32_t size, uint8_t data[16], uint32_t cod
     return ret;
 }
 
-/* uOFW _kirk7Xor: keep the last input block, decrypt, XOR data into the first
- * output block, the kept block to data */
 static int kirk7_xor(uint8_t *buf, uint32_t size, uint8_t data[16], uint32_t code) {
     uint8_t block[16];
     for (int i = 0; i < 16; i++) block[i] = buf[size + 4 + i];
@@ -144,8 +120,6 @@ static int kirk7_xor(uint8_t *buf, uint32_t size, uint8_t data[16], uint32_t cod
     }
     return ret;
 }
-
-/* ---- keys -------------------------------------------------------------------------- */
 
 static const uint32_t CODES[] = { 3, 4, 5, 12, 13, 14, 16, 17, 18, 83, 87, 100 };
 #define NCODES (sizeof CODES / sizeof CODES[0])
@@ -166,8 +140,6 @@ int psp_chnnlsv_set_keys(const psp_chnnlsv_keys *k) {
 
 int psp_chnnlsv_ready(void) { return g_ready; }
 
-/* A key value: exactly 32 hex digits (either case), spaces, tabs, ':' and ','
- * between them ignored. The digits are gathered first, then paired. */
 static int hex16(const char *s, uint8_t out[16]) {
     static const char DIGITS[] = "0123456789abcdef";
     uint8_t nib[32];
@@ -201,7 +173,6 @@ int psp_chnnlsv_load_key_file(const char *path, char *err, size_t errcap) {
         *eq = '\0';
         char name[32], tail;
         if (sscanf(line, "%31s", name) != 1) continue;
-        /* names this module does not use are skipped */
         unsigned n;
         size_t slot = NCODES;
         const int is_sd = sscanf(name, "sd%u%c", &n, &tail) == 1 && n >= 1 && n <= 6;
@@ -221,12 +192,9 @@ int psp_chnnlsv_load_key_file(const char *path, char *err, size_t errcap) {
 
 #define SD_KEY(n) (g_keys.sd_key[(n) - 1])
 
-/* The hash's scramble code for a mode (uOFW sceSdRemoveValue / GetLastIndex). */
 static uint32_t hash_code(uint32_t mode) {
     return mode == 6 ? 17 : mode == 4 ? 13 : mode == 2 ? 5 : mode == 1 ? 3 : mode == 3 ? 12 : 16;
 }
-
-/* ---- uOFW _SdCrypt ------------------------------------------------------------------- */
 
 static int sd_crypt(uint8_t *buf, uint8_t *data, uint32_t size, const uint8_t seed[16], uint32_t *counter, uint32_t mode) {
     int ret;
@@ -266,8 +234,7 @@ static int sd_crypt(uint8_t *buf, uint8_t *data, uint32_t size, const uint8_t se
     const uint32_t c = *counter;
     if (c != 1) {
         memcpy(block1, block2, 12);
-        /* as uOFW has it: the counter's low byte minus one, then the upper
-         * bytes of (counter - 1) */
+
         block1[12] = (uint8_t)((c & 0xFF) - 1);
         block1[13] = (uint8_t)((c - 1) >> 8);
         block1[14] = (uint8_t)((c - 1) >> 16);
@@ -285,8 +252,6 @@ static int sd_crypt(uint8_t *buf, uint8_t *data, uint32_t size, const uint8_t se
     return ret;
 }
 
-/* ---- the module's functions -------------------------------------------------------- */
-
 int psp_sd_set_index(psp_sd_index *ctx, int mode) {
     if (!ctx) return (int)PSP_CHNNLSV_ERROR_ILLEGAL_ADDR;
     ctx->mode = (uint32_t)mode;
@@ -299,7 +264,7 @@ int psp_sd_set_index(psp_sd_index *ctx, int mode) {
 int psp_sd_remove_value(psp_sd_index *ctx, const uint8_t *data, uint32_t size) {
     if (!ctx || (!data && size)) return (int)PSP_CHNNLSV_ERROR_ILLEGAL_ADDR;
     if (ctx->size > 16) return (int)PSP_CHNNLSV_ERROR_ILLEGAL_SIZE;
-    if (ctx->size + size < 17) {                         /* uOFW: still fits the 16-byte block */
+    if (ctx->size + size < 17) {
         for (uint32_t i = 0; i < size; i++) ctx->key[ctx->size + i] = data[i];
         ctx->size += size;
         return 0;
@@ -310,7 +275,7 @@ int psp_sd_remove_value(psp_sd_index *ctx, const uint8_t *data, uint32_t size) {
     uint32_t keep = (ctx->size + size) & 0xF;
     if (keep == 0) keep = 16;
     ctx->size = keep;
-    const uint32_t take = size - keep;                   /* the rest is kept for the next call */
+    const uint32_t take = size - keep;
     memcpy(ctx->key, data + take, keep);
     int ret = 0;
     for (uint32_t i = 0; i < take; i++) {
@@ -325,7 +290,6 @@ int psp_sd_remove_value(psp_sd_index *ctx, const uint8_t *data, uint32_t size) {
     return ret;
 }
 
-/* one step of the CMAC-style subkey: shift left by one bit, 0x87 folded in */
 static void shift1(uint8_t b[16]) {
     const uint8_t x = (b[0] & 0x80) ? 0x87 : 0;
     for (int i = 0; i < 15; i++) b[i] = (uint8_t)(b[i] << 1 | b[i + 1] >> 7);
@@ -396,8 +360,8 @@ int psp_sd_create_list(psp_sd_list *ctx, int mode, int gen_mode, uint8_t data[16
             ret = kirk5(KIRK_BUF3, 16);
             for (int i = 0; i < 16; i++) KIRK_BUF4[i] ^= SD_KEY(3)[i];
         } else if (mode == 2) {
-            ret = kirk5(KIRK_BUF4, 16);                    /* as uOFW: kirk_buf4 as the header, unlike */
-        } else if (mode == 1) {                            /* the other modes (kirk_buf3) */
+            ret = kirk5(KIRK_BUF4, 16);
+        } else if (mode == 1) {
             ret = kirk4(KIRK_BUF4, 16, 4);
         } else if (mode == 3) {
             for (int i = 0; i < 16; i++) KIRK_BUF4[i] ^= SD_KEY(2)[i];

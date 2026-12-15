@@ -1,6 +1,4 @@
-/* Ad hoc tests (src/hle/adhoc.c) against a fake link that plays the other
- * player: the connect step, the address and peer list, and PTP streams --
- * connect (refused, then accepted), send, receive, accept. No network. */
+
 
 #include "psprecomp/hle.h"
 #include "psprecomp/adhoc.h"
@@ -33,7 +31,6 @@ static uint32_t call(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint32
 }
 #define CALL(nid, ...) call(nid, __VA_ARGS__)
 
-/* ---- the fake link: one other player, messages queued both ways ---- */
 static const uint8_t ME[6] = { 0x02, 0x50, 0x32, 0x69, 0x00, 0x01 };
 static const uint8_t PEER[6] = { 0x02, 0x50, 0x32, 0x69, 0x00, 0x02 };
 static int g_state;
@@ -67,7 +64,6 @@ static int l_recv(uint8_t from[6], uint8_t *buf, uint32_t cap) {
 }
 static const psp_adhoc_link LINK = { l_begin, l_state, l_end, l_self, l_peers, l_send, l_recv };
 
-/* a message from the peer: kind, ports, data */
 static void peer_says(int kind, uint16_t p1, uint16_t p2, const char *data) {
     uint8_t *d = g_in[g_nin].d;
     const int n = data ? (int)strlen(data) : 0;
@@ -89,7 +85,6 @@ int main(void) {
     psp_hle_init();
     psp_adhoc_set_link(&LINK);
 
-    /* the connect step (sceNetAdhocDiscover): running while the player picks, then done */
     const uint32_t BLOCK = 0x08900000u;
     for (uint32_t i = 0; i < 0x40; i += 4) psp_write32(BLOCK + i, 0xEEEEEEEEu);
     CHECK(CALL(0x941B3877, BLOCK, 0, 0, 0, 0, 0, 0, 0) == 0, "Discover InitStart");
@@ -99,14 +94,12 @@ int main(void) {
     CHECK(CALL(0x944DDBC6, 0xFFFFFFFFu, 0, 0, 0, 0, 0, 0, 0) == 2, "done once the link is up");
     CHECK(psp_read32(BLOCK + 0x20) == 0, "result 0 at block + 0x20 (0x%08X)", psp_read32(BLOCK + 0x20));
 
-    /* the address and the peer list */
     const uint32_t MAC = 0x08900100u;
     CHECK(CALL(0x0C622081, MAC, 0, 0, 0, 0, 0, 0, 0) == 0 && psp_read8(MAC + 5) == 0x01, "sceWlanGetEtherAddr gives this player's address");
     const uint32_t LEN = 0x08900200u, BUF = 0x08900300u;
     CHECK(CALL(0xE162CB14, LEN, 0, 0, 0, 0, 0, 0, 0) == 0 && psp_read32(LEN) == 152, "peer list size: one peer, 152 bytes");
     CHECK(CALL(0xE162CB14, LEN, BUF, 0, 0, 0, 0, 0, 0) == 0 && psp_read8(BUF + 132 + 5) == 0x02, "the peer's address in the list");
 
-    /* PTP: connect -- the first try is refused (no one listening yet), then accepted */
     const uint32_t PMAC = 0x08900400u;
     for (int i = 0; i < 6; i++) psp_write8(PMAC + (uint32_t)i, PEER[i]);
     uint32_t s = CALL(0x877F6D66, MAC, 0, PMAC, 1, 2792, 200000, 300, 0);
@@ -119,7 +112,6 @@ int main(void) {
     peer_says(M_PTP_ACK, 1, lport, NULL);
     CHECK(CALL(0xFC6FC07B, s, 0, 1, 0, 0, 0, 0, 0) == 0, "Connect completes on the ACK");
 
-    /* send and receive */
     const uint32_t DATA = 0x08900500u, DLEN = 0x08900600u;
     psp_mem_write_block(DATA, "hello", 5);
     psp_write32(DLEN, 5);
@@ -136,7 +128,6 @@ int main(void) {
     CHECK(CALL(0x8BEA2B3E, s, DATA, DLEN, 0, 1, 0, 0, 0) != NOT_YET, "after the peer closes: an error, not not-yet");
     CHECK(CALL(0x157E6225, s, 0, 0, 0, 0, 0, 0, 0) == 0, "Close");
 
-    /* accept: a SYN to a listening port becomes a socket, answered with ACK */
     const uint32_t l = CALL(0xE08BDAC1, MAC, 1, 2792, 200000, 300, 1, 0, 0);
     CHECK(l >= 1, "PtpListen");
     const uint32_t AMAC = 0x08900700u, APORT = 0x08900710u;
@@ -147,15 +138,13 @@ int main(void) {
     CHECK(psp_read8(AMAC + 5) == 0x02 && psp_read16(APORT) == 0x4321, "with the peer's address and port");
     peer_says(M_PTP_SYN, 0x1111, 9, NULL);
     psp_write32(DLEN, 64);
-    CALL(0x8BEA2B3E, a, DATA, DLEN, 0, 1, 0, 0, 0);          /* pumps the link */
+    CALL(0x8BEA2B3E, a, DATA, DLEN, 0, 1, 0, 0, 0);
     CHECK(last_kind() == M_PTP_RST, "a SYN to a port no one listens on is refused");
 
-    /* the network dialog with the ad hoc action: ends with result 0 at once,
-     * no question -- matching starts the link in the game's role */
     g_state = PSP_ADHOC_LINK_IDLE;
     const uint32_t NC = 0x08900800u;
     for (uint32_t i = 0; i < 0x44; i += 4) psp_write32(NC + i, 0);
-    psp_write32(NC + 0x30, 2);                               /* PSP_NETCONF_ACTION_CONNECT_ADHOC */
+    psp_write32(NC + 0x30, 2);
     psp_write32(NC + 0x1C, 0xEEEEEEEEu);
     const uint32_t NC_INIT = 0x4DB1E739, NC_STATUS = 0x6332AA39, NC_UPDATE = 0x91E70E35, NC_SHUT = 0xF88155F6;
     g_role = -1;
@@ -166,12 +155,10 @@ int main(void) {
     CHECK(CALL(NC_SHUT, 0, 0, 0, 0, 0, 0, 0, 0) == 0 && CALL(NC_STATUS, 0, 0, 0, 0, 0, 0, 0, 0) == 4, "FINISHED");
     CHECK(CALL(NC_STATUS, 0, 0, 0, 0, 0, 0, 0, 0) == 0, "then NONE");
 
-    /* matching starts the link in the game's role: mode 2 joins (the address is asked) */
     CHECK(CALL(0xCA5EDA6F, 2, 4, 7, 1024, 0, 0, 0, 0) >= 1 && g_role == PSP_ADHOC_ROLE_JOIN && g_state == PSP_ADHOC_LINK_ASKING,
           "MatchingCreate as client: the link joins (role %d)", g_role);
     g_state = PSP_ADHOC_LINK_UP;
 
-    /* MAC addresses as text and back (PSP2i hands the host's address over as text) */
     const uint32_t MACIN = 0x08901000u, TEXT = 0x08901100u, MACOUT = 0x08901200u;
     const uint8_t mac[6] = { 0x02, 0x50, 0x32, 0x69, 0xAB, 0x0C };
     char text[18];
@@ -184,7 +171,6 @@ int main(void) {
     for (int i = 0; i < 6; i++) same &= psp_read8(MACOUT + (uint32_t)i) == mac[i];
     CHECK(same, "and back to the same address");
 
-    /* a stream to oneself (PSP2i's host is a client of its own party) */
     const uint32_t SELF = 0x08901300u, PEERMAC = 0x08901310u, PEERPORT = 0x08901320u;
     for (int i = 0; i < 6; i++) psp_write8(SELF + (uint32_t)i, ME[i]);
     const int nout = g_nout;

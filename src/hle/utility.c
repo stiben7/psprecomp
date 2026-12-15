@@ -1,25 +1,4 @@
-/* psprecomp — sceUtility: the savedata utility.
- *
- * The firmware's save/load service. A game fills a SceUtilitySavedataParam,
- * calls InitStart, polls GetStatus until the utility reports FINISHED (3),
- * reads base.result, calls ShutdownStart and polls until NONE (0).
- *
- * Save data lives under ms0:/PSP/SAVEDATA/<gameName><saveName>/<fileName>,
- * with PARAM.SFO and any icon/picture/sound files the game supplies. A
- * saveName of "<>" means no particular save: the directory is <gameName>.
- * On hardware the data file is encrypted with a per-game key and PARAM.SFO
- * carries its hashes (SAVEDATA_FILE_LIST, SAVEDATA_PARAMS). With a crypto
- * provider (psp_savedata_set_crypto; the toolkit's is psp_savedata_chnnlsv,
- * src/hle/savecrypt.c) saves are read and written that way; encrypted saves
- * are recognised by SAVEDATA_PARAMS, so plain saves written earlier still
- * load. Without a provider, or for a mode it does not write, the data file
- * is stored as given.
- *
- * Implemented modes: AUTOLOAD/LOAD (0/2), AUTOSAVE/SAVE (1/3), and GETSIZE
- * (22) for the no-save case. Any other
- * mode is reported by number and completes with an error result rather than
- * a fabricated success.
- */
+
 
 #include "psprecomp/hle.h"
 
@@ -41,23 +20,22 @@
 
 enum { ST_NONE = 0, ST_INIT = 1, ST_RUNNING = 2, ST_FINISHED = 3, ST_SHUTDOWN = 4 };
 
-/* SceUtilitySavedataParam offsets (pspsdk psputility_savedata.h). */
-#define SD_RESULT    0x1C      /* base.result */
+#define SD_RESULT    0x1C
 #define SD_MODE      0x30
-#define SD_GAMENAME  0x3C      /* char[13] */
-#define SD_SAVENAME  0x4C      /* char[20] */
-#define SD_FILENAME  0x64      /* char[13] */
+#define SD_GAMENAME  0x3C
+#define SD_SAVENAME  0x4C
+#define SD_FILENAME  0x64
 #define SD_DATABUF   0x74
 #define SD_BUFSIZE   0x78
 #define SD_DATASIZE  0x7C
-#define SD_KEY       0x5DC     /* u8[16]: the game's save key (0 = none) */
-#define SD_SECUREVER 0x5EC     /* secureVersion */
-#define SD_SIZEINFO  0x5FC     /* SceUtilitySavedataSizeInfo *, used by GETSIZE */
+#define SD_KEY       0x5DC
+#define SD_SECUREVER 0x5EC
+#define SD_SIZEINFO  0x5FC
 
 #define SAVEDATA_LOAD_NO_DATA     0x80110307u
 #define SAVEDATA_LOAD_ACCESS_ERR  0x80110305u
 #define SAVEDATA_SAVE_ACCESS_ERR  0x80110385u
-#define UTILITY_INVALID_PARAM     0x80110001u   /* used for modes not implemented */
+#define UTILITY_INVALID_PARAM     0x80110001u
 
 static const psp_savedata_crypto *g_crypto;
 void psp_savedata_set_crypto(const psp_savedata_crypto *c) { g_crypto = c; }
@@ -70,22 +48,17 @@ void psp_utility_reset(void) { g_status = ST_NONE; g_param = 0; g_polls = 0; }
 int psp_utility_savedata_busy(void) { return g_status != ST_NONE; }
 void psp_utility_init(void)  { psp_utility_reset(); }
 
-#define SD_NAMELIST  0x60      /* char (*)[20], for the list modes */
-#define SD_SFO       0x80      /* SceUtilitySavedataSFOParam */
-#define SFO_TITLE    0x000     /* char[0x80] */
-#define SFO_SDTITLE  0x080     /* char[0x80] */
-#define SFO_DETAIL   0x100     /* char[0x400] */
-#define SFO_PARENTAL 0x500     /* u8 */
-#define SD_ICON0     0x584     /* PspUtilitySavedataFileData: buf, bufSize, size, unknown */
+#define SD_NAMELIST  0x60
+#define SD_SFO       0x80
+#define SFO_TITLE    0x000
+#define SFO_SDTITLE  0x080
+#define SFO_DETAIL   0x100
+#define SFO_PARENTAL 0x500
+#define SD_ICON0     0x584
 #define SD_ICON1     0x594
 #define SD_PIC1      0x5A4
 #define SD_SND0      0x5B4
 
-/* The save's directory name. "<>" is not a name: it stands for "no
- * particular save", with no suffix at all, so the directory is the game name
- * alone -- the same rule GETSIZE uses. Pasting
- * it in literally also made an invalid Windows path ('<' and '>' are not
- * allowed), which is what failed mode 1 with SAVE_ACCESS_ERROR. */
 static void save_name(uint32_t p, char *out, size_t cap) {
     psp_str(p + SD_SAVENAME, out, cap);
     if (!strcmp(out, "<>")) out[0] = '\0';
@@ -98,7 +71,6 @@ static void savedir(uint32_t p, char *out, size_t cap) {
     snprintf(out, cap, "ms0:/PSP/SAVEDATA/%s%s", game, save);
 }
 
-/* PSPRECOMP_SAVEDATA_TRACE: the parameter block as the game filled it. */
 static void trace_param(uint32_t p) {
     static int on = -1;
     if (on < 0) on = getenv("PSPRECOMP_SAVEDATA_TRACE") != NULL;
@@ -118,7 +90,6 @@ static void trace_param(uint32_t p) {
             psp_read32(p + SD_PIC1 + 8), psp_read32(p + SD_SND0 + 8));
 }
 
-/* A whole host file, malloc'd. */
 static uint8_t *read_file(const char *host, uint32_t *len) {
     FILE *f = fopen(host, "rb");
     if (!f) return NULL;
@@ -131,7 +102,6 @@ static uint8_t *read_file(const char *host, uint32_t *len) {
     return b;
 }
 
-/* A PARAM.SFO value: pointer into sfo and its length, or NULL. */
 static const uint8_t *sfo_value(const uint8_t *sfo, uint32_t n, const char *key, uint32_t *len) {
     if (n < 20 || memcmp(sfo, "\0PSF", 4)) return NULL;
     uint32_t keys, data, count;
@@ -154,25 +124,14 @@ static int has_key(uint32_t p) {
     return 0;
 }
 
-/* The crypt mode for a new save, as pspsdk's savedata samples choose it: 3
- * with the game's key, 1 without (a request shorter than pspsdk's full
- * SceUtilitySavedataParam, 0x600 bytes, has no key field). Newer firmware
- * picks mode 5 for some games by secureVersion; that is not done here. Loading does not depend
- * on this: a save's own mode (SAVEDATA_PARAMS) is tried first. */
 static int crypt_mode_for(uint32_t p) {
     return has_key(p) ? 3 : 1;
 }
 
-/* SAVEDATA_PARAMS' first byte -> the save's crypt mode: 0 plain; 0x01 mode 1
- * and 0x21 mode 3 (the flags pspsdk's samples set); 0x41 is the newer
- * format, taken to be mode 5 (no source yet: the file hash confirms it). */
 static int file_mode_of(uint8_t flags) {
     return flags == 0 ? 0 : flags == 0x21 ? 3 : flags == 0x41 ? 5 : 1;
 }
 
-/* PSPRECOMP_SAVE_KEY_FILE=path: the game's 16-byte save key, as hex, written
- * to that file the first time the game saves or loads with one -- for a
- * separate tool that converts encrypted saves. Off unless set. */
 static void dump_key(uint32_t p) {
     static int done;
     const char *path = getenv("PSPRECOMP_SAVE_KEY_FILE");
@@ -185,11 +144,6 @@ static void dump_key(uint32_t p) {
     done = 1;
 }
 
-/* The save's data file as the game would get it: decrypted when it is
- * encrypted (SAVEDATA_PARAMS' first byte, 0 = written plain). 0 with *out
- * (malloc'd) and *out_len; 1 no data file; 2 encrypted and not readable here
- * (no crypto provider, no key, or decryption failed). quiet: no log lines
- * (GETSIZE asks before every load). */
 static int read_save(uint32_t p, int quiet, uint8_t **out, uint32_t *out_len) {
     char dir[64], file[14], guest[96], host[1024];
     savedir(p, dir, sizeof dir);
@@ -232,7 +186,6 @@ static int read_save(uint32_t p, int quiet, uint8_t **out, uint32_t *out_len) {
     uint32_t plen = 0;
     int rc = -1, used = file_mode;
     if (g_crypto && (file_mode <= 1 || keyed)) {
-        /* the file's mode first, then the request's, then without the hash check */
         rc = g_crypto->decrypt(file_mode, fdata, flen, keyed ? key : NULL, have_hash ? hash : NULL, &plain, &plen);
         if (rc && want != file_mode) { used = want; rc = g_crypto->decrypt(want, fdata, flen, keyed ? key : NULL, have_hash ? hash : NULL, &plain, &plen); }
         if (rc && have_hash) {
@@ -244,12 +197,7 @@ static int read_save(uint32_t p, int quiet, uint8_t **out, uint32_t *out_len) {
     free(fdata);
     if (rc) {
         free(plain);
-        /* Not readable here. Handing the game the encrypted bytes as a
-         * loaded save made PSP2i take it for broken data and ask to delete
-         * every save (LISTALLDELETE), then load again, forever. As no data
-         * (uOFW utility_savedata.h LOAD_NO_DATA / RW_NO_DATA) the game goes
-         * on without it; the file is left as it is, and saving over it keeps
-         * a copy first (backup_encrypted). */
+
         if (!quiet)
             fprintf(stderr, "psprecomp: savedata %s/%s is encrypted (mode %d) and cannot be read here (%s): "
                             "reported as no save; the file is left untouched\n", dir, file, file_mode,
@@ -274,7 +222,6 @@ static uint32_t do_load(uint32_t p) {
     return 0;
 }
 
-/* Copy `size` guest bytes at `addr` into a host file. 0 on success. */
 static int write_guest(const char *host, uint32_t addr, uint32_t size) {
     FILE *f = fopen(host, "wb");
     if (!f) return -1;
@@ -288,14 +235,8 @@ static int write_guest(const char *host, uint32_t addr, uint32_t size) {
     return fclose(f) == 0 ? 0 : -1;
 }
 
-/* PARAM.SFO for the save, in the standard PSF layout: a 20-byte header, one
- * 16-byte index entry per key (keys sorted), the key table, then the data
- * table (each value padded to its maximum length, 4-byte aligned). */
 typedef struct { const char *key; int is_int; const char *s; uint32_t v; uint32_t max; const uint8_t *bin; } sfo_entry;
 
-/* is_int 2 = binary (bin, max bytes). Builds into buf (zero-filled, at least
- * 16-byte padded past the end); returns the size, or 0. *params_off gets the
- * data offset of SAVEDATA_PARAMS if present. */
 static uint32_t build_sfo(uint8_t *buf, uint32_t cap, const sfo_entry *e, int n, uint32_t *params_off) {
     memset(buf, 0, cap);
     uint32_t keys = 20 + 16u * (uint32_t)n, klen = 0, dlen = 0;
@@ -332,7 +273,6 @@ static int write_host(const char *host, const uint8_t *b, size_t n) {
     return fclose(f) == 0 && ok ? 0 : -1;
 }
 
-/* host_src -> host_dst, whole file. 0 on success. */
 static int copy_file(const char *src, const char *dst) {
     uint32_t n = 0;
     uint8_t *d = read_file(src, &n);
@@ -344,11 +284,6 @@ static int copy_file(const char *src, const char *dst) {
     return ok ? 0 : -1;
 }
 
-/* Saving plain over an encrypted save (no crypto provider, or a mode the
- * provider does not write): the old data file and PARAM.SFO are copied first
- * to <dir>.encrypted-backup/ (once; an existing backup is never replaced), so
- * the game writing a new save never costs the old one -- it can still be
- * decrypted later. */
 static void backup_encrypted(const char *dir, const char *file) {
     char guest[160], host[1024], bdir[1024], src[1024], dst[1100];
     snprintf(guest, sizeof guest, "%s/PARAM.SFO", dir);
@@ -362,7 +297,7 @@ static void backup_encrypted(const char *dir, const char *file) {
     psp_io_host_path(dir, bdir, sizeof bdir);
     snprintf(bdir + strlen(bdir), sizeof bdir - strlen(bdir), ".encrypted-backup");
     struct stat st;
-    if (stat(bdir, &st) == 0) return;                       /* kept from the first time */
+    if (stat(bdir, &st) == 0) return;
     host_mkdir(bdir);
     const char *names[2] = { file, "PARAM.SFO" };
     for (int i = 0; i < 2; i++) {
@@ -374,17 +309,12 @@ static void backup_encrypted(const char *dir, const char *file) {
     fprintf(stderr, "psprecomp: savedata %s is encrypted and is being saved plain: kept a copy in %s\n", dir, bdir);
 }
 
-/* AUTOSAVE / SAVE: create the directory, then write the data file, the
- * icon/picture/sound files the game provides, and PARAM.SFO. The data file
- * is encrypted when a crypto provider is set (see the note at the top of
- * this file), else stored as given. */
 static uint32_t do_save(uint32_t p) {
     char dir[64], file[14], guest[96], host[1024];
     savedir(p, dir, sizeof dir);
     psp_str(p + SD_FILENAME, file, sizeof file);
     if (!file[0]) return SAVEDATA_SAVE_ACCESS_ERR;
-    /* Create every missing component of the host path (a fresh root has no
-     * ms/ or PSP/SAVEDATA/ yet); existing directories are fine. */
+
     psp_io_host_path(dir, host, sizeof host);
     for (char *c = host + 1; *c; c++) {
         if (*c != '/' && *c != '\\') continue;
@@ -398,8 +328,7 @@ static uint32_t do_save(uint32_t p) {
 
     snprintf(guest, sizeof guest, "%s/%s", dir, file);
     psp_io_host_path(guest, host, sizeof host);
-    /* Encrypted as the firmware does when a provider is set (the mode the
-     * request calls for; a keyed mode needs the game's key). */
+
     const uint32_t dbuf = psp_read32(p + SD_DATABUF), dsize = psp_read32(p + SD_DATASIZE);
     int mode = g_crypto ? crypt_mode_for(p) : 0;
     uint8_t hash[16] = { 0 };
@@ -416,7 +345,7 @@ static uint32_t do_save(uint32_t p) {
         free(plain);
     }
     if (!mode || !dsize) { mode = 0; memset(hash, 0, sizeof hash); }
-    if (!mode) backup_encrypted(dir, file);       /* before the plain file replaces it */
+    if (!mode) backup_encrypted(dir, file);
     if (enc) {
         const int wr = write_host(host, enc, elen);
         free(enc);
@@ -443,8 +372,7 @@ static uint32_t do_save(uint32_t p) {
     psp_str(p + SD_SFO + SFO_TITLE, title, sizeof title);
     psp_str(p + SD_SFO + SFO_SDTITLE, sdtitle, sizeof sdtitle);
     psp_str(p + SD_SFO + SFO_DETAIL, detail, sizeof detail);
-    /* SAVEDATA_FILE_LIST: 99 entries of name[13], hash[16], pad[3];
-     * SAVEDATA_PARAMS: 128 bytes, filled by the hash below (zero = plain). */
+
     static uint8_t file_list[99 * 32];
     memset(file_list, 0, sizeof file_list);
     snprintf((char *)file_list, 13, "%s", file);
@@ -470,11 +398,8 @@ static uint32_t do_save(uint32_t p) {
     return 0;
 }
 
-/* RW_NO_DATA is 0x80110327 -- the value PSP2i itself tests for after GETSIZE
- * (0x08D68D5C). 0x8011032C, used here before, is RW_BAD_STATUS. */
 #define SAVEDATA_RW_NO_DATA 0x80110327u
 
-/* SceUtilitySavedataSizeInfo (60 bytes) and its entries (u64 size, name[16]). */
 #define SI_NSECURE   0
 #define SI_NNORMAL   4
 #define SI_SECURE    8
@@ -488,12 +413,9 @@ static uint32_t do_save(uint32_t p) {
 #define SI_OVERKB    48
 #define SI_OVERSTR   52
 
-/* The memory stick this runtime reports everywhere (see sceIoDevctl in
- * iofilemgr.c): 1 GB free in 32 KB clusters. */
 #define MS_SECTOR    0x8000u
 #define MS_FREE      (1024ull * 1024 * 1024)
 
-/* Firmware-style size text: "1 GB", "512 KB", "0 KB". */
 static void space_text(uint64_t bytes, int round_up, char out[8]) {
     static const char *const suf[] = { "B", "KB", "MB", "GB" };
     char t[24];
@@ -508,18 +430,13 @@ static void write_text(uint32_t at, const char s[8]) {
     for (uint32_t i = 0; i < 8; i++) psp_write8(at + i, (uint8_t)s[i]);
 }
 
-/* GETSIZE (22): how much space would writing these files need. The
- * firmware fills the size-info block whether or not the save exists, and
- * returns 0 for an existing save or SAVEDATA_RW_NO_DATA for a new one --
- * both of which PSP2i treats as a successful query, then reads neededKB
- * (0x08D68D5C). A saveName of "<>" means any save of this game. */
 static uint32_t do_getsize(uint32_t p) {
     char guest[64], host[1024];
     savedir(p, guest, sizeof guest);
     psp_io_host_path(guest, host, sizeof host);
     struct stat st;
     int exists = stat(host, &st) == 0;
-    if (exists) {                       /* a save LOAD would report as none is none here too */
+    if (exists) {
         uint8_t *d = NULL;
         uint32_t n = 0;
         if (read_save(p, 1, &d, &n) == 2) exists = 0;
@@ -528,8 +445,7 @@ static uint32_t do_getsize(uint32_t p) {
 
     uint32_t si = psp_read32(p + SD_SIZEINFO);
     if (si) {
-        /* Bytes to write, and bytes already occupied by the same files
-         * (which a save would overwrite). */
+
         uint64_t write = 0, overwrite = 0;
         for (int list = 0; list < 2; list++) {
             uint32_t n = psp_read32(si + (list ? SI_NNORMAL : SI_NSECURE));
@@ -559,18 +475,6 @@ static uint32_t do_getsize(uint32_t p) {
     return exists ? 0 : SAVEDATA_RW_NO_DATA;
 }
 
-/* SIZES (8): free space on the stick, the space an existing save takes, and
- * the space a new one would take -- PSP2i asks this before its download
- * feature ("open website") writes NPJH50332DL/DOWNLOAD.FLD. Pointers in the
- * parameter block (pspsdk psputility_savedata.h: SceUtilitySavedataParam's
- * msFree / msData / utilityData, SceUtilitySavedataMsFreeInfo, MsDataInfo,
- * UsedDataInfo):
- *   +0x5D0 msFree:      s32 clusterSize, freeClusters, freeSpaceKB; char freeSpaceStr[8]
- *   +0x5D4 msData:      char gameName[13] + pad[3], saveName[20] (inputs), then
- *   +0x5D8 utilityData: the used-data info below (msData's at +0x24)
- *   used-data info:     s32 usedClusters, usedSpaceKB; char usedSpaceStr[8];
- *                       s32 usedSpace32KB; char usedSpace32Str[8]
- * A save that does not exist gives SIZES_NO_DATA (and zero sizes). */
 #define SD_MSFREE   0x5D0
 #define SD_MSDATA   0x5D4
 #define SD_UTILDATA 0x5D8
@@ -583,13 +487,11 @@ static void write_used(uint32_t at, uint64_t bytes) {
     psp_write32(at + 4, (uint32_t)((bytes + 1023) / 1024));
     space_text(bytes, 1, txt);
     write_text(at + 8, txt);
-    psp_write32(at + 16, (uint32_t)(clusters * (MS_SECTOR / 1024)));   /* in 32 KB clusters, as KB */
+    psp_write32(at + 16, (uint32_t)(clusters * (MS_SECTOR / 1024)));
     space_text(clusters * MS_SECTOR, 1, txt);
     write_text(at + 20, txt);
 }
 
-/* Bytes in the files of a host directory, each rounded up to a cluster (as
- * the stick stores them); -1 if it does not exist. */
 static int64_t dir_bytes(const char *host) {
     struct stat st;
     if (stat(host, &st) != 0) return -1;
@@ -646,12 +548,11 @@ static uint32_t do_sizes(uint32_t p) {
             result = SAVEDATA_SIZES_NO_DATA;
             for (uint32_t i = 0; i < 28; i += 4) psp_write32(msdata + 0x24 + i, 0);
         } else {
-            write_used(msdata + 0x24, (uint64_t)bytes + MS_SECTOR);   /* + the directory entry */
+            write_used(msdata + 0x24, (uint64_t)bytes + MS_SECTOR);
         }
         fprintf(stderr, "psprecomp: savedata sizes: %s %s\n", guest, bytes < 0 ? "absent" : "present");
     }
     if (util) {
-        /* a new save of this parameter block: its data, PARAM.SFO, and the directory */
         const uint64_t data = psp_read32(p + SD_DATASIZE);
         write_used(util, (data + MS_SECTOR - 1) / MS_SECTOR * MS_SECTOR + 2 * (uint64_t)MS_SECTOR);
     }
@@ -661,7 +562,7 @@ static uint32_t do_sizes(uint32_t p) {
 static void hle_SavedataInitStart(void) {
     const uint64_t t0 = psp_sched_now_us();
     uint32_t p = psp_arg(0);
-    if (g_status != ST_NONE) { psp_ret(0x80110002u); return; }   /* busy */
+    if (g_status != ST_NONE) { psp_ret(0x80110002u); return; }
     g_param = p;
     uint32_t mode = psp_read32(p + SD_MODE);
     trace_param(p);
@@ -687,8 +588,6 @@ static void hle_SavedataInitStart(void) {
     psp_ret(0);
 }
 
-/* INIT -> RUNNING -> FINISHED on successive polls (the work is already done),
- * SHUTDOWN -> NONE after ShutdownStart. */
 static void hle_SavedataGetStatus(void) {
     int s = g_status;
     if (g_status == ST_INIT) g_status = ST_RUNNING;
@@ -697,12 +596,10 @@ static void hle_SavedataGetStatus(void) {
     psp_ret((uint32_t)s);
 }
 
-/* (animSpeed): the per-frame tick that drives the dialog. The work was done in
- * InitStart, so there is nothing left for it to advance. */
 static void hle_SavedataUpdate(void) { psp_ret(0); }
 
 static void hle_SavedataShutdownStart(void) {
-    if (g_status != ST_FINISHED) { psp_ret(0x80110005u); return; }  /* bad status */
+    if (g_status != ST_FINISHED) { psp_ret(0x80110005u); return; }
     g_status = ST_SHUTDOWN;
     psp_ret(0);
 }

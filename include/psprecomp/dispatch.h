@@ -1,16 +1,4 @@
-/* psprecomp — the address → function dispatch table.
- *
- * Most calls in recompiled code are direct: `jal 0x1234` becomes a plain C
- * call to psp_func_00001234(). Some are not — `jalr $t9` and `jr $t9` take
- * their target from a register, and MIPS uses that for function pointers,
- * vtables, callbacks and switch tables.
- *
- * Those go through here: the generated code registers every function it
- * defines, and an indirect transfer looks the target up at run time. This is
- * the same mechanism lynxrecomp uses for computed jumps, and it is what lets a
- * partially-discovered module still run — an unregistered target is a named,
- * catchable failure rather than a jump into nowhere.
- */
+
 #ifndef PSPRECOMP_DISPATCH_H
 #define PSPRECOMP_DISPATCH_H
 
@@ -22,59 +10,30 @@ extern "C" {
 
 typedef void (*psp_fn_t)(void);
 
-/* Register one recompiled function. The generated code calls this for every
- * function it defines, from a single init routine. */
 void psp_register(uint32_t addr, psp_fn_t fn);
 void psp_register_label(uint32_t addr, psp_fn_t fn);
 void psp_dispatch_set_budget(uint64_t calls, void (*on_exceeded)(void));
 uint64_t psp_dispatch_calls(void);
 
-/* Look up a target. Returns NULL if nothing is registered there. */
 psp_fn_t psp_lookup(uint32_t addr);
 
-/* Call through the table. An unregistered address invokes the miss handler
- * (below) rather than crashing, so bring-up gets a report naming the address
- * instead of an access violation. */
 void psp_dispatch(uint32_t addr);
-/* The calling PSP thread stops for good (waits for vblanks forever), as one
- * spinning in a one-instruction `j .` does on hardware; the rest keeps running. */
+
 void psp_park_thread(void);
 
-/* Called when psp_dispatch hits an unregistered address. The default prints
- * the address and aborts; a host can override it to log and continue, which is
- * useful while discovery is still incomplete. */
-/* ---- function-entry trace ------------------------------------------------
- * Generated functions call psp_trace_enter() on entry when the code is built
- * with PSPRECOMP_TRACE; otherwise the call compiles away entirely.
- *
- * This exists because a dispatch miss reports the bad *target* and says
- * nothing about who jumped there. Recompiled functions are ordinary C, so the
- * information is on the host stack — but reading it portably is more trouble
- * than recording it, and a short history of entered functions also shows how
- * the code arrived, not just where it was. */
 void psp_trace_enter(uint32_t addr);
 void psp_trace_dump(void);
 void psp_trace_reset(void);
 uint32_t psp_trace_last(void);
 void psp_trace_watch(uint32_t addr, void (*fn)(uint32_t));
 
-/* Function hooks. A function listed in the recompiler's --hooks file calls
- * psp_hook_find on entry; a registered hook receives the original function
- * and may run it (before/after its own work, with altered arguments) or not.
- * For a port's deliberate, documented changes to game behaviour. */
 typedef void (*psp_hook_fn)(void (*original)(void));
 void        psp_hook_set(uint32_t addr, psp_hook_fn fn);
-/* allegrexrecomp emit --hook-all: every function (but tail-call cycle members)
- * has its own hook pointer, registered here by psp_recomp_register, so any of
- * them can be hooked at run time. psp_hook_addr is the function whose hook is
- * being entered (set just before the hook runs: read it first thing). */
+
 void        psp_hook_slot(uint32_t addr, psp_hook_fn *slot);
 int         psp_hook_hookable(uint32_t addr);
 extern uint32_t psp_hook_addr;
 
-/* Run-time switches for instructions emitted with an alternative
- * (allegrexrecomp emit --switches): non-zero = the alternative runs. The host
- * sets them; all start off. */
 extern uint8_t psp_switch[32];
 psp_hook_fn psp_hook_find(uint32_t addr);
 void psp_trace_loop(uint32_t addr);
@@ -86,20 +45,14 @@ uint64_t psp_sp_violations(void);
 uint32_t psp_sp_first_bad(void);
 int32_t  psp_sp_first_delta(void);
 void psp_trace_watch_label(uint32_t addr, void (*fn)(uint32_t));
-/* Called for *every* label executed (trace builds). The differential oracle
- * uses it to stop recompiled code after exactly N labels. */
+
 void psp_trace_set_mark_hook(void (*fn)(uint32_t));
-/* Called on every function entry (trace builds). */
 void psp_trace_set_enter_hook(void (*fn)(uint32_t));
 void psp_trace_marks_init(uint32_t lo, uint32_t words);
 int psp_trace_was_marked(uint32_t addr);
 uint32_t psp_trace_loop_addr(void);
 uint64_t psp_trace_loop_hits(void);
 
-/* Optional hook that prints extra context when a dispatch miss happens. The
- * HLE layer installs one so a wild pointer is reported alongside the firmware
- * calls that recently returned zero -- dispatch itself must not depend on the
- * HLE layer, hence the indirection. */
 typedef void (*psp_miss_ctx_fn_t)(void);
 void psp_set_miss_context(psp_miss_ctx_fn_t fn);
 void psp_miss_context(void);
@@ -107,8 +60,6 @@ void psp_miss_context(void);
 typedef void (*psp_miss_fn_t)(uint32_t addr);
 void psp_set_miss_handler(psp_miss_fn_t fn);
 
-/* Number of registered functions, and how many misses have occurred — the
- * latter is a direct measure of how much the analysis is still missing. */
 uint32_t psp_dispatch_count(void);
 uint64_t psp_dispatch_misses(void);
 
@@ -118,4 +69,4 @@ void psp_dispatch_reset(void);
 }
 #endif
 
-#endif /* PSPRECOMP_DISPATCH_H */
+#endif

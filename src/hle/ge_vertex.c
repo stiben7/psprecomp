@@ -1,11 +1,9 @@
-/* psprecomp — the GE's per-vertex stages. See include/psprecomp/ge_vertex.h. */
 
 #include "psprecomp/ge_vertex.h"
 
 #include <math.h>
 #include <string.h>
 
-/* A GE float argument is the top 24 bits of an IEEE single. */
 static float f24(uint32_t arg) {
     uint32_t b = arg << 8;
     float f;
@@ -13,20 +11,14 @@ static float f24(uint32_t arg) {
     return f;
 }
 
-/* An RGB colour argument (R in the low byte), as 0..1. */
 static void rgb(uint32_t arg, float out[3]) {
     for (int k = 0; k < 3; k++) out[k] = (float)((arg >> (8 * k)) & 0xFF) / 255.0f;
 }
 
-/* The GE keeps a 4x3 matrix as its columns one after another (x, y, z, then
- * the translation; pspsdk's sceGuSetMatrix sends ScePspFMatrix4 columns in
- * that order), so element (row, column) is m[3 * column + row]. Each output
- * row is the dot product of the input with that row, plus the translation
- * for a point (with_t) and not for a direction. */
 static void ge_apply(const float *m, const float in[3], float out[3], int with_t) {
     float r[3];
     for (int row = 0; row < 3; row++) {
-        const float *col = m + row;            /* steps of 3 walk along the row */
+        const float *col = m + row;
         float acc = in[0] * col[0];
         acc += in[1] * col[3];
         acc += in[2] * col[6];
@@ -93,8 +85,6 @@ void psp_ge_light(const psp_ge_lighting *L, const float color[4], const float po
     const float *dif = (L->mat_update & 2) ? color : L->mat_diffuse;
     const float *spc = (L->mat_update & 4) ? color : L->mat_specular;
 
-    /* Emissive plus the global ambient light on the material's ambient
-     * colour; the alpha comes from this term alone. */
     float sum[4], spec[3] = { 0, 0, 0 };
     for (int k = 0; k < 3; k++) sum[k] = L->mat_emissive[k] + L->global_ambient[k] * amb[k];
     sum[3] = L->global_ambient[3] * amb[3];
@@ -102,7 +92,7 @@ void psp_ge_light(const psp_ge_lighting *L, const float color[4], const float po
     for (int l = 0; l < 4; l++) {
         if (!L->enabled[l]) continue;
         float to[3];
-        if (L->type[l] == 0) memcpy(to, L->pos[l], sizeof to);        /* directional: pos is the direction */
+        if (L->type[l] == 0) memcpy(to, L->pos[l], sizeof to);
         else for (int k = 0; k < 3; k++) to[k] = L->pos[l][k] - pos[k];
         const float dist = sqrtf(dot3(to, to));
         float d = 0.0f;
@@ -119,7 +109,7 @@ void psp_ge_light(const psp_ge_lighting *L, const float color[4], const float po
             scale = a > 0.0f ? 1.0f / a : 1.0f;
             if (scale > 1.0f) scale = 1.0f;
             if (scale < 0.0f) scale = 0.0f;
-            if (L->type[l] >= 2) {                                     /* spot */
+            if (L->type[l] >= 2) {
                 const float len = sqrtf(dot3(L->dir[l], L->dir[l]));
                 const float ang = len > 0.0f ? dot3(L->dir[l], to) / len : 0.0f;
                 scale = ang >= L->spot_cut[l] ? scale * powf(ang, L->spot_exp[l]) : 0.0f;
@@ -130,7 +120,6 @@ void psp_ge_light(const psp_ge_lighting *L, const float color[4], const float po
             sum[k] += (L->ambient[l][k] * amb[k] + L->diffuse[l][k] * dif[k] * d) * scale;
 
         if (L->comp[l] == 1) {
-            /* The hardware's half vector uses a fixed viewer at +z. */
             float h[3] = { to[0], to[1], to[2] + 1.0f };
             const float hl = sqrtf(dot3(h, h));
             const float s = hl > 0.0f ? dot3(h, nrm) / hl : 0.0f;

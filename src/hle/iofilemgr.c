@@ -1,17 +1,4 @@
-/* psprecomp — IoFileMgrForUser.
- *
- * The PSP's file API, mapped onto a host directory. Games address the UMD as
- * `disc0:/` and the Memory Stick as `ms0:/`, so those prefixes are rewritten to
- * subdirectories of a root the host chooses.
- *
- * The UMD can instead be served straight from a disc image (an ISO9660 .iso,
- * psp_io_set_disc_image): files, directories and sector-range reads come from
- * the image, read-only, and the other devices stay under the root.
- *
- * Reads go straight into guest memory, which means a game loading assets is
- * doing the real thing -- and a texture or model that arrives byte-correct is
- * strong evidence the recompiled code around it is behaving too.
- */
+
 
 #include "psprecomp/hle.h"
 
@@ -22,6 +9,8 @@
 #include <time.h>
 
 #ifdef _WIN32
+#  define WIN32_LEAN_AND_MEAN
+#  include <windows.h>
 #  include <io.h>
 #  include <direct.h>
 #  define fseek64 _fseeki64
@@ -31,6 +20,7 @@
 #  include <dirent.h>
 #  include <strings.h>
 #  include <unistd.h>
+#  include <pthread.h>
 #  define fseek64 fseeko
 #  define ftell64 ftello
 #  define host_mkdir(p) mkdir(p, 0777)
@@ -39,7 +29,6 @@
 #define MAX_FILES 64
 #define MAX_DIRS  16
 
-/* Open flags, as the guest passes them. */
 #define PSP_O_RDONLY 0x0001
 #define PSP_O_WRONLY 0x0002
 #define PSP_O_RDWR   0x0003
@@ -56,35 +45,24 @@
 #define ERR_ASYNC_BUSY 0x80020329u
 #define ERR_NOASYNC  0x8002032Au
 
-/* An open file. Asynchronous operations complete at once -- the data is on a
- * host disk -- and park their result for sceIoWaitAsync / sceIoPollAsync. */
 typedef struct {
     FILE   *f;
     int     used;
     int     async_pending;
     int64_t async_result;
-    /* A raw-sector open (disc0:/sce_lbn...) is a window onto one file:
-     * `base` is where the window starts in the host file, `limit` its length.
-     * An ordinary open has base 0 and limit -1. */
+
     int64_t base;
     int64_t limit;
-    /* From the disc image: f is NULL, the window is in the image, and `pos`
-     * is the position within it (the image's FILE is shared). */
+
     int     iso;
     int64_t pos;
-    /* Memory-stick files (saves, DLC): what was done with them, logged at
-     * close through psp_io_set_ms_log -- where save and DLC load time goes. */
+
     int      ms;
     char     name[96];
     uint32_t reads, seeks;
     uint64_t bytes, read_us, open_at;
 } io_file;
 
-/* The UMD's sector map: where each file starts on the disc. The host serves
- * the disc from extracted files, which have no sectors, so the extraction
- * step records them (<root>/disc_lba.txt: "LBN SIZE PATH" per line). Games
- * read a file's start sector from SceIoStat.st_private[0] -- the UMD
- * filesystem fills it -- and then open the data by sector range. */
 typedef struct { uint32_t lba, size; char path[192]; } umd_entry;
 static umd_entry *g_umd;
 static int        g_numd;
@@ -93,8 +71,8 @@ static int        g_numd;
 typedef struct {
     int used;
     char path[1024];
-    int  is_disc;        /* a disc0:/umd0: directory ... */
-    char disc[512];      /* ... and its path within the disc */
+    int  is_disc;
+    char disc[512];
 #ifdef _WIN32
     intptr_t handle;
     struct _finddata_t data;
@@ -103,9 +81,9 @@ typedef struct {
 #else
     DIR *dir;
 #endif
-    int iso;             /* listing the disc image: */
-    int cursor;          /* 0 ".", 1 "..", then g_umd[cursor - 2] onward */
-    int ms;              /* a memory-stick directory: its entries are logged (psp_io_set_ms_log) */
+    int iso;
+    int cursor;
+    int ms;
 } io_dir;
 
 static io_file g_file[MAX_FILES];
@@ -114,16 +92,167 @@ static char    g_root[512];
 static uint64_t g_bytes_read;
 static int     g_trace = -1;
 
-/* ---- a disc image ----------------------------------------------------------- */
-
 static FILE    *g_iso;
 static int64_t  g_iso_size;
-static uint8_t *g_umd_dir;       /* per g_umd entry: a directory (images only) */
-static time_t  *g_umd_time;      /* per g_umd entry: its recorded date (images only) */
+static uint8_t *g_umd_dir;
+static time_t  *g_umd_time;
+
+#define ISO_BLK  (256u * 1024u)
+#define ISO_NBLK 256
+
+typedef struct { int64_t blk; uint8_t *data; uint32_t len; uint64_t used; } iso_slot;
+
+#ifdef _WIN32
+#  define ISO_LOCK()   AcquireSRWLockExclusive(&g_iso_lk)
+#  define ISO_UNLOCK() ReleaseSRWLockExclusive(&g_iso_lk)
+#  define ISO_WAIT()   SleepConditionVariableSRW(&g_iso_cv, &g_iso_lk, INFINITE, 0)
+#  define ISO_WAKE()   WakeAllConditionVariable(&g_iso_cv)
+static SRWLOCK            g_iso_lk = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_iso_cv = CONDITION_VARIABLE_INIT;
+#else
+#  define ISO_LOCK()   pthread_mutex_lock(&g_iso_lk)
+#  define ISO_UNLOCK() pthread_mutex_unlock(&g_iso_lk)
+#  define ISO_WAIT()   pthread_cond_wait(&g_iso_cv, &g_iso_lk)
+#  define ISO_WAKE()   pthread_cond_broadcast(&g_iso_cv)
+static pthread_mutex_t g_iso_lk = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_iso_cv = PTHREAD_COND_INITIALIZER;
+#endif
+
+static iso_slot g_slot[ISO_NBLK];
+static uint64_t g_iso_tick;
+static int64_t  g_iso_at = -1;
+static int64_t  g_iso_last = -2;
+static int64_t  g_iso_want = -1;
+static int      g_iso_thread;
+static uint64_t g_st_reads, g_st_bytes, g_st_hits, g_st_miss, g_st_ahead, g_st_disc_us, g_st_wait_us, g_st_at;
+
+static uint64_t host_us(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (uint64_t)(c.QuadPart / f.QuadPart) * 1000000u + (uint64_t)(c.QuadPart % f.QuadPart) * 1000000u / (uint64_t)f.QuadPart;
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+#endif
+}
+
+static iso_slot *iso_block(int64_t b, int ahead) {
+    iso_slot *v = NULL;
+    for (int i = 0; i < ISO_NBLK; i++) {
+        iso_slot *s = &g_slot[i];
+        if (s->data && s->blk == b) {
+            if (!ahead) { s->used = ++g_iso_tick; g_st_hits++; }
+            return s;
+        }
+        if (!v || (v->data && (!s->data || s->used < v->used))) v = s;
+    }
+    const int64_t off = b * (int64_t)ISO_BLK;
+    if (!g_iso || off >= g_iso_size) return NULL;
+    if (!v->data && !(v->data = (uint8_t *)malloc(ISO_BLK))) return NULL;
+    uint32_t n = ISO_BLK;
+    if (off + (int64_t)n > g_iso_size) n = (uint32_t)(g_iso_size - off);
+    const uint64_t t0 = host_us();
+    v->blk = -1;
+    if (g_iso_at != off && fseek64(g_iso, off, SEEK_SET) != 0) { g_iso_at = -1; return NULL; }
+    const size_t got = fread(v->data, 1, n, g_iso);
+    g_iso_at = got == n ? off + (int64_t)n : -1;
+    g_st_disc_us += host_us() - t0;
+    if (got != n) return NULL;
+    v->blk = b;
+    v->len = n;
+    v->used = ++g_iso_tick;
+    if (ahead) g_st_ahead++; else g_st_miss++;
+    return v;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI iso_ahead_main(LPVOID p) {
+#else
+static void *iso_ahead_main(void *p) {
+#endif
+    (void)p;
+    ISO_LOCK();
+    for (;;) {
+        while (g_iso_want < 0) ISO_WAIT();
+        const int64_t b = g_iso_want;
+        g_iso_want = -1;
+        iso_block(b, 1);
+    }
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static void iso_ahead_start(void) {
+    if (g_iso_thread) return;
+    g_iso_thread = 1;
+#ifdef _WIN32
+    HANDLE t = CreateThread(NULL, 0, iso_ahead_main, NULL, 0, NULL);
+    if (t) CloseHandle(t); else g_iso_thread = -1;
+#else
+    pthread_t t;
+    if (pthread_create(&t, NULL, iso_ahead_main, NULL) == 0) pthread_detach(t); else g_iso_thread = -1;
+#endif
+}
+
+static void iso_set_file(FILE *f, int close_old) {
+    ISO_LOCK();
+    for (int i = 0; i < ISO_NBLK; i++) { free(g_slot[i].data); g_slot[i].data = NULL; g_slot[i].blk = -1; }
+    if (close_old && g_iso && g_iso != f) fclose(g_iso);
+    g_iso = f;
+    g_iso_size = 0;
+    if (f && fseek64(f, 0, SEEK_END) == 0) g_iso_size = ftell64(f);
+    g_iso_at = -1;
+    g_iso_last = -2;
+    g_iso_want = -1;
+    ISO_UNLOCK();
+}
+
+static size_t iso_copy(int64_t off, void *dst, size_t n) {
+    uint8_t *out = (uint8_t *)dst;
+    size_t done = 0;
+    const uint64_t t0 = host_us();
+    iso_ahead_start();
+    ISO_LOCK();
+    while (done < n) {
+        const int64_t at = off + (int64_t)done;
+        const int64_t b = at / (int64_t)ISO_BLK;
+        iso_slot *s = iso_block(b, 0);
+        if (!s) break;
+        const uint32_t in = (uint32_t)(at - b * (int64_t)ISO_BLK);
+        if (in >= s->len) break;
+        size_t k = s->len - in;
+        if (k > n - done) k = n - done;
+        memcpy(out + done, s->data + in, k);
+        done += k;
+        if (b == g_iso_last + 1 || b == g_iso_last) { g_iso_want = b + 1; ISO_WAKE(); }
+        g_iso_last = b;
+    }
+    g_st_reads++;
+    g_st_bytes += done;
+    const uint64_t now = host_us();
+    g_st_wait_us += now - t0;
+    if (!g_st_at) g_st_at = now;
+    if (now - g_st_at >= 10000000u) {
+        fprintf(stderr, "disc: %.1f s: %llu reads, %.1f MB; blocks %llu cached, %llu read, %llu read ahead; disc %.1f ms, game waited %.1f ms\n",
+                (now - g_st_at) / 1e6, (unsigned long long)g_st_reads, g_st_bytes / 1048576.0,
+                (unsigned long long)g_st_hits, (unsigned long long)g_st_miss, (unsigned long long)g_st_ahead,
+                g_st_disc_us / 1000.0, g_st_wait_us / 1000.0);
+        g_st_reads = g_st_bytes = g_st_hits = g_st_miss = g_st_ahead = g_st_disc_us = g_st_wait_us = 0;
+        g_st_at = now;
+    }
+    ISO_UNLOCK();
+    return done;
+}
 
 static int iso_read(int64_t off, void *dst, size_t n) {
-    if (fseek64(g_iso, off, SEEK_SET) != 0) return 0;
-    return fread(dst, 1, n, g_iso) == n;
+    return iso_copy(off, dst, n) == n;
 }
 
 static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -157,7 +286,6 @@ static void umd_add(uint32_t lba, uint32_t size, const char *path, int is_dir, c
     g_numd++;
 }
 
-/* Every entry of the directory at (lba, size), recursively, as paths under `prefix`. */
 static void iso_walk(uint32_t lba, uint32_t size, const char *prefix, int depth) {
     if (depth > 16 || size > (16u << 20)) return;
     uint8_t *d = (uint8_t *)malloc(size);
@@ -165,7 +293,7 @@ static void iso_walk(uint32_t lba, uint32_t size, const char *prefix, int depth)
     if (!iso_read((int64_t)lba * UMD_SECTOR, d, size)) { free(d); return; }
     for (uint32_t i = 0; i < size; ) {
         const uint32_t len = d[i];
-        if (len == 0) { i = (i / UMD_SECTOR + 1) * UMD_SECTOR; continue; }   /* records never cross a sector */
+        if (len == 0) { i = (i / UMD_SECTOR + 1) * UMD_SECTOR; continue; }
         if (len < 34 || i + len > size) break;
         const uint8_t *e = d + i;
         const uint32_t nl = e[32];
@@ -174,7 +302,7 @@ static void iso_walk(uint32_t lba, uint32_t size, const char *prefix, int depth)
             uint32_t k = 0;
             for (; k < nl && k < sizeof name - 1 && e[33 + k] != ';'; k++) name[k] = (char)e[33 + k];
             name[k] = '\0';
-            if (k && name[k - 1] == '.') name[k - 1] = '\0';                  /* "NAME." with no extension */
+            if (k && name[k - 1] == '.') name[k - 1] = '\0';
             char path[192];
             snprintf(path, sizeof path, "%s%s%s", prefix, prefix[0] ? "/" : "", name);
             const int is_dir = (e[25] & 2) != 0;
@@ -186,23 +314,18 @@ static void iso_walk(uint32_t lba, uint32_t size, const char *prefix, int depth)
     free(d);
 }
 
-/* Serve the UMD from an ISO9660 image (the runtime keeps `f`, read-only).
- * 0, or -1 if it is not one. NULL goes back to the extracted files. */
 int psp_io_set_disc_image(FILE *f) {
-    if (g_iso) fclose(g_iso);
-    g_iso = NULL;
+    iso_set_file(NULL, 1);
     free(g_umd); free(g_umd_dir); free(g_umd_time);
     g_umd = NULL; g_umd_dir = NULL; g_umd_time = NULL;
     g_numd = 0;
     if (!f) { if (g_root[0]) psp_io_set_root(g_root); return 0; }
-    g_iso = f;
+    iso_set_file(f, 1);
     uint8_t pvd[UMD_SECTOR];
     if (!iso_read(16 * (int64_t)UMD_SECTOR, pvd, sizeof pvd) || pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5) != 0) {
-        g_iso = NULL;
+        iso_set_file(NULL, 0);
         return -1;
     }
-    fseek64(f, 0, SEEK_END);
-    g_iso_size = ftell64(f);
     iso_walk(le32(pvd + 156 + 2), le32(pvd + 156 + 10), "", 0);
     fprintf(stderr, "psprecomp: UMD from a disc image: %d files and folders, %lld MB\n",
             g_numd, (long long)(g_iso_size >> 20));
@@ -219,7 +342,7 @@ int psp_io_open_disc_image(const char *path) {
 int psp_io_has_disc_image(void) { return g_iso != NULL; }
 
 static void load_lba_map(void) {
-    if (g_iso) return;                       /* the image has its own sectors */
+    if (g_iso) return;
     free(g_umd);
     g_umd = NULL;
     g_numd = 0;
@@ -247,8 +370,6 @@ static void load_lba_map(void) {
     fclose(f);
 }
 
-/* Optional separate folder for the memory stick (ms0:), e.g. a test copy of
- * the saves; empty = <root>/ms. */
 static char g_ms_root[512];
 void psp_io_set_ms_root(const char *dir) { snprintf(g_ms_root, sizeof g_ms_root, "%s", dir ? dir : ""); }
 
@@ -257,7 +378,6 @@ void psp_io_set_root(const char *root) {
     load_lba_map();
 }
 
-/* The path within the disc for a disc0:/umd0: guest path, else NULL. */
 static const char *disc_rel(const char *guest) {
     const char *p;
     if      (!strncmp(guest, "disc0:", 6)) p = guest + 6;
@@ -282,7 +402,6 @@ static const umd_entry *umd_find(const char *rel) {
     return NULL;
 }
 
-/* A whole file from the disc image (e.g. the EBOOT), malloc'd, or NULL. */
 uint8_t *psp_io_disc_file(const char *rel, uint32_t *len) {
     while (*rel == '/' || *rel == '\\') rel++;
     const umd_entry *e = g_iso ? umd_find(rel) : NULL;
@@ -293,7 +412,6 @@ uint8_t *psp_io_disc_file(const char *rel, uint32_t *len) {
     return b;
 }
 
-/* The file whose extent contains sector `lbn`. */
 static const umd_entry *umd_find_lbn(uint32_t lbn) {
     for (int i = 0; i < g_numd; i++) {
         uint32_t secs = (g_umd[i].size + UMD_SECTOR - 1) / UMD_SECTOR;
@@ -316,12 +434,9 @@ void psp_io_init(void) { g_root[0] = '\0'; psp_io_reset(); }
 
 uint64_t psp_io_bytes_read(void) { return g_bytes_read; }
 
-/* Host callback for memory-stick opens (ms0:), e.g. a game's download data. */
 static void (*g_ms_log)(const char *line);
-static const char *g_ms_open_name;   /* the memory-stick open being made (its stats start) */
-/* PSP2I_FILE_LOG=1: also each memory-stick folder entry listed and each file's
- * statistics at close (every line is written and flushed twice: costly while
- * DLC loads -- hundreds of files). */
+static const char *g_ms_open_name;
+
 static int file_log(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("PSP2I_FILE_LOG"); on = e && *e == '1'; }
@@ -334,13 +449,8 @@ static int tracing(void) {
     return g_trace;
 }
 
-/* Rewrite a PSP path into a host path. The device prefix becomes a
- * subdirectory so a disc image and a memory-stick image can coexist under one
- * root without colliding. */
 #ifndef _WIN32
-/* PSP paths ignore case; a case-sensitive host filesystem (Linux, some
- * Android storage) needs a missing component matched against its directory.
- * Only the part after `prefix` (the root and the device folder) is fixed. */
+
 static void fix_case(char *path, size_t prefix) {
     if (access(path, F_OK) == 0) return;
     size_t i = prefix;
@@ -352,7 +462,7 @@ static void fix_case(char *path, size_t prefix) {
         const char saved = path[i];
         path[i] = '\0';
         if (access(path, F_OK) != 0) {
-            path[start - 1] = '\0';                         /* the directory holding it */
+            path[start - 1] = '\0';
             DIR *d = opendir(path);
             path[start - 1] = '/';
             struct dirent *e;
@@ -365,7 +475,7 @@ static void fix_case(char *path, size_t prefix) {
         }
         const int found = access(path, F_OK) == 0;
         path[i] = saved;
-        if (!found) return;                                 /* missing: nothing below it exists either */
+        if (!found) return;
     }
 }
 #endif
@@ -390,14 +500,8 @@ static void map_path(const char *guest, char *out, size_t cap) {
 #endif
 }
 
-/* For other HLE modules that touch guest paths (the savedata utility). */
 void psp_io_host_path(const char *guest, char *out, size_t cap) { map_path(guest, out, cap); }
 
-/* ---- files --------------------------------------------------------------- */
-
-/* Open `guest` with PSP flags. Returns a descriptor or an error code; with
- * `keep_on_error` a descriptor is allocated even when the open fails, and the
- * failure is reported through `*err` (the asynchronous form). */
 static uint32_t new_fd(FILE *f, int64_t base, int64_t limit, int iso) {
     for (int i = 0; i < MAX_FILES; i++) {
         if (g_file[i].used) continue;
@@ -408,13 +512,12 @@ static uint32_t new_fd(FILE *f, int64_t base, int64_t limit, int iso) {
         g_file[i].limit = limit;
         g_file[i].iso = iso;
         if (f && base) fseek64(f, base, SEEK_SET);
-        return (uint32_t)(i + 3);                 /* 0-2 are the std streams */
+        return (uint32_t)(i + 3);
     }
     if (f) fclose(f);
     return ERR_EMFILE;
 }
 
-/* A disc0:/umd0: open served by the disc image. */
 static uint32_t iso_open(const char *guest, const char *rel, uint32_t flags, int keep_on_error, int64_t *err) {
     int64_t base = -1, limit = -1;
     unsigned lbn, rsize;
@@ -422,7 +525,7 @@ static uint32_t iso_open(const char *guest, const char *rel, uint32_t flags, int
         base = (int64_t)lbn * UMD_SECTOR;
         limit = rsize;
     } else if (!rel[0]) {
-        base = 0; limit = g_iso_size;            /* the whole disc */
+        base = 0; limit = g_iso_size;
     } else {
         const umd_entry *e = umd_find(rel);
         if (e && !g_umd_dir[e - g_umd]) { base = (int64_t)e->lba * UMD_SECTOR; limit = e->size; }
@@ -435,18 +538,20 @@ static uint32_t iso_open(const char *guest, const char *rel, uint32_t flags, int
     return new_fd(NULL, ok ? base : 0, ok ? limit : 0, 1);
 }
 
+static int (*g_io_redirect)(const char *guest, char *host, size_t cap);
+void psp_io_set_redirect(int (*fn)(const char *guest, char *host, size_t cap)) { g_io_redirect = fn; }
+
 static uint32_t do_open(const char *guest, uint32_t flags, int keep_on_error, int64_t *err) {
     char host[1024];
-    {
+    const int redirected = g_io_redirect && g_io_redirect(guest, host, sizeof host);
+    if (!redirected) {
         const char *r = disc_rel(guest);
         if (r && g_iso) return iso_open(guest, r, flags, keep_on_error, err);
+        map_path(guest, host, sizeof host);
     }
-    map_path(guest, host, sizeof host);
 
-    /* disc0:/sce_lbn0x<sector>_size0x<bytes>: the disc by sector range. It is
-     * served from whichever extracted file contains the range. */
     int64_t base = 0, limit = -1;
-    const char *rel = disc_rel(guest);
+    const char *rel = redirected ? NULL : disc_rel(guest);
     unsigned lbn, rsize;
     if (rel && sscanf(rel, "sce_lbn0x%x_size0x%x", &lbn, &rsize) == 2) {
         const umd_entry *e = umd_find_lbn(lbn);
@@ -470,12 +575,11 @@ static uint32_t do_open(const char *guest, uint32_t flags, int keep_on_error, in
     else if (flags & (PSP_O_WRONLY | PSP_O_RDWR)) mode = "r+b";
 
     FILE *f = fopen(host, mode);
-    /* O_CREAT without O_TRUNC creates a missing file but keeps an existing
-     * one's contents. */
+
     if (!f && (flags & PSP_O_CREAT)) f = fopen(host, "w+b");
     *err = 0;
     if (tracing()) fprintf(stderr, "sceIoOpen(%s, 0x%X)%s\n", guest, flags, f ? "" : " -> not found");
-    g_ms_open_name = NULL;                  /* this open's alone (a failed one returns early) */
+    g_ms_open_name = NULL;
     if (g_ms_log && (!strncmp(guest, "ms0:", 4) || !strncmp(guest, "fatms0:", 7))) {
         char line[600];
         snprintf(line, sizeof line, "sceIoOpen(%s, 0x%X)%s", guest, flags, f ? "" : " -> not found");
@@ -483,9 +587,7 @@ static uint32_t do_open(const char *guest, uint32_t flags, int keep_on_error, in
         g_ms_open_name = guest;
     }
     if (!f) {
-        /* A failed open is normal (a game probing for a save file) and is not
-         * worth a warning; PSPRECOMP_IO_TRACE shows them when a game cannot
-         * find assets it expects. */
+
         *err = (int64_t)(int32_t)ERR_ENOENT;
         if (!keep_on_error) return ERR_ENOENT;
     }
@@ -511,8 +613,7 @@ static void hle_Open(void) {
 }
 
 static void hle_OpenAsync(void) {
-    /* The descriptor is returned at once; whether the open succeeded is the
-     * async result. */
+
     char guest[512];
     int64_t err;
     psp_str(psp_arg(0), guest, sizeof guest);
@@ -542,7 +643,7 @@ static void hle_Close(void) {
         g_ms_log(line);
     }
     h->ms = 0;
-    if (h->f) fclose(h->f);                 /* never the shared disc image (f is NULL for it) */
+    if (h->f) fclose(h->f);
     h->f = NULL;
     h->used = 0;
     psp_ret(0);
@@ -551,28 +652,23 @@ static void hle_Close(void) {
 static int64_t do_read(io_file *h, uint32_t dst, uint32_t size) {
     if (!h->f && !h->iso) return (int64_t)(int32_t)ERR_BADF;
     if (h->iso && !g_iso) return (int64_t)(int32_t)ERR_BADF;
-    if (h->limit >= 0) {                     /* a sector window ends where it ends */
+    if (h->limit >= 0) {
         int64_t at = h->iso ? h->pos : ftell64(h->f) - h->base;
         int64_t left = h->limit - at;
         if (left <= 0) return 0;
         if ((int64_t)size > left) size = (uint32_t)left;
     }
     if (!size) return 0;
-    if (h->iso && fseek64(g_iso, h->base + h->pos, SEEK_SET) != 0) return 0;
 
-    /* Read through a host buffer and then place it, so a read that straddles
-     * the end of a guest region is rejected by the memory layer rather than
-     * writing past it. */
     uint8_t *tmp = (uint8_t *)malloc(size);
     if (!tmp) return (int64_t)(int32_t)SCE_KERNEL_ERROR_NO_MEMORY;
 
     const uint64_t t0 = h->ms ? psp_sched_now_us() : 0;
-    size_t got = fread(tmp, 1, size, h->iso ? g_iso : h->f);
+    size_t got = h->iso ? iso_copy(h->base + h->pos, tmp, size) : fread(tmp, 1, size, h->f);
     if (h->ms) { h->reads++; h->bytes += got; h->read_us += psp_sched_now_us() - t0; }
     if (h->iso) h->pos += (int64_t)got;
     if (got && psp_mem_write_block(dst, tmp, (uint32_t)got) != 0) {
-        /* Fall back to byte-at-a-time so a partially mapped destination still
-         * gets what fits, and the bad-access counter records the rest. */
+
         for (size_t i = 0; i < got; i++) psp_write8(dst + (uint32_t)i, tmp[i]);
     }
     free(tmp);
@@ -597,8 +693,6 @@ static void hle_ReadAsync(void) {
     psp_ret(0);
 }
 
-/* (fd, SceInt64 *res). The operation already completed; hand back its result.
- * WaitAsync and PollAsync differ only in whether they would have blocked. */
 static void wait_async(int poll) {
     io_file *h = fd_arg();
     if (!h) { psp_ret(ERR_BADF); return; }
@@ -618,7 +712,6 @@ static void hle_Write(void) {
     io_file *h = fd_arg();
     uint32_t src = psp_arg(1), size = psp_arg(2);
 
-    /* fd 1 and 2 are stdout/stderr: a game writing there is talking to us. */
     int32_t fd = (int32_t)psp_arg(0);
     if (fd == 1 || fd == 2) {
         for (uint32_t i = 0; i < size; i++) fputc(psp_read8(src + i), stderr);
@@ -635,16 +728,12 @@ static void hle_Write(void) {
     psp_ret((uint32_t)put);
 }
 
-/* sceIoLseek takes a 64-bit offset and returns one. Under o32 a 64-bit
- * argument is register-aligned, so it lands in $a2:$a3 rather than $a1:$a2 --
- * and the result comes back in $v0:$v1. Getting either wrong makes every seek
- * land somewhere plausible but wrong. */
 static void hle_Lseek(void) {
     io_file *h = fd_arg();
     if (h && h->ms) h->seeks++;
     uint64_t off = (uint64_t)psp_arg(2) | ((uint64_t)psp_arg(3) << 32);
     uint32_t whence = psp_arg(4);
-    if (h && h->iso) {                      /* positions within the image window */
+    if (h && h->iso) {
         int64_t target = whence == 1 ? h->pos + (int64_t)off : whence == 2 ? h->limit + (int64_t)off : (int64_t)off;
         if (target < 0) {
             psp_cpu.r[PSP_REG_V0] = ERR_EINVAL;
@@ -662,7 +751,6 @@ static void hle_Lseek(void) {
         return;
     }
 
-    /* Positions are relative to the window for a sector-range open. */
     int64_t target;
     if (whence == 1)      target = ftell64(h->f) + (int64_t)off;
     else if (whence == 2) {
@@ -693,11 +781,6 @@ static void hle_Rename(void) {
     psp_ret(rename(ha, hb) == 0 ? 0 : ERR_ENOENT);
 }
 
-/* ---- stat ---------------------------------------------------------------- */
-
-/* SceIoStat (88 bytes): st_mode, st_attr, SceOff st_size, three
- * ScePspDateTime (u16 year..second, u32 microsecond; 16 bytes each) for
- * ctime/atime/mtime, then six private words. */
 #define SCE_IO_STAT_SIZE 88
 
 static void write_datetime(uint32_t at, time_t t) {
@@ -716,9 +799,6 @@ static void write_datetime(uint32_t at, time_t t) {
     psp_write32(at + 12, 0);
 }
 
-/* Fill a SceIoStat from a host path. Returns 0, or -1 if the path is absent.
- * `disc` is the path within the UMD for a disc0: file (NULL otherwise): the
- * UMD filesystem reports a file's start sector in st_private[0]. */
 static int fill_stat(const char *host, uint32_t out, const char *disc) {
 #ifdef _WIN32
     struct _stat64 st;
@@ -730,8 +810,7 @@ static int fill_stat(const char *host, uint32_t out, const char *disc) {
     int is_dir = S_ISDIR(st.st_mode);
 #endif
     for (uint32_t i = 0; i < SCE_IO_STAT_SIZE; i += 4) psp_write32(out + i, 0);
-    /* FIO_S_IFDIR 0x1000 / FIO_S_IFREG 0x2000, rwx for everyone; the
-     * attribute word mirrors it as FIO_SO_IFDIR 0x10 / FIO_SO_IFREG 0x20. */
+
     psp_write32(out + 0, (is_dir ? 0x1000u : 0x2000u) | 0x1FFu);
     psp_write32(out + 4, (is_dir ? 0x10u : 0x20u) | 0x7u);
     uint64_t size = is_dir ? 0 : (uint64_t)st.st_size;
@@ -747,7 +826,6 @@ static int fill_stat(const char *host, uint32_t out, const char *disc) {
     return 0;
 }
 
-/* A SceIoStat for a disc-image entry (rel "" = the root). 0, or -1 if absent. */
 static int iso_stat(const char *rel, uint32_t out) {
     int is_dir = 1;
     uint32_t size = 0, lba = 0;
@@ -762,7 +840,7 @@ static int iso_stat(const char *rel, uint32_t out) {
         t = g_umd_time[e - g_umd];
     }
     for (uint32_t i = 0; i < SCE_IO_STAT_SIZE; i += 4) psp_write32(out + i, 0);
-    psp_write32(out + 0, (is_dir ? 0x1000u : 0x2000u) | 0x16Du);   /* read and execute only */
+    psp_write32(out + 0, (is_dir ? 0x1000u : 0x2000u) | 0x16Du);
     psp_write32(out + 4, (is_dir ? 0x10u : 0x20u) | 0x5u);
     psp_write32(out + 8, size);
     write_datetime(out + 16, t);
@@ -775,6 +853,11 @@ static int iso_stat(const char *rel, uint32_t out) {
 static void hle_Getstat(void) {
     char guest[512], host[1024];
     psp_str(psp_arg(0), guest, sizeof guest);
+    if (g_io_redirect && g_io_redirect(guest, host, sizeof host)) {
+        const int rc = fill_stat(host, psp_arg(1), NULL);
+        psp_ret(rc == 0 ? 0 : ERR_ENOENT);
+        return;
+    }
     if (g_iso && disc_rel(guest)) {
         const int r = iso_stat(disc_rel(guest), psp_arg(1));
         if (tracing()) fprintf(stderr, "sceIoGetstat(%s) [image]%s\n", guest, r ? " -> not found" : "");
@@ -801,12 +884,6 @@ static void hle_Remove(void) {
     psp_ret(remove(host) == 0 ? 0 : ERR_ENOENT);
 }
 
-/* Device control. Only commands whose meaning is established are answered;
- * anything else is reported by number and refused, rather than acknowledged
- * with a made-up success. The memory-stick commands and the free-space
- * record are pspsdk's (BSD): pspmscm.h (0x02025806 inserted?, 0x02415821 /
- * 0x02415822 the insert / eject callback) and pspiofilemgr_devctl.h
- * (0x02425818, the free-space record). */
 static void hle_Devctl(void) {
     char dev[64];
     psp_str(psp_arg(0), dev, sizeof dev);
@@ -816,21 +893,19 @@ static void hle_Devctl(void) {
     int ms = !strncmp(dev, "ms0:", 4) || !strncmp(dev, "fatms0:", 7);
     if (ms) {
         switch (cmd) {
-        case 0x02025806:   /* is a memory stick inserted? -> 1 */
+        case 0x02025806:
             if (out && outlen >= 4) psp_write32(out, 1);
             psp_ret(0);
             return;
-        case 0x02415821:   /* register insert/eject callback: indata = &cbid */
-            if (in) psp_sched_notify_callback(psp_read32(in), 1);   /* 1 = inserted */
+        case 0x02415821:
+            if (in) psp_sched_notify_callback(psp_read32(in), 1);
             psp_ret(0);
             return;
-        case 0x02415822:   /* unregister it */
+        case 0x02415822:
             psp_ret(0);
             return;
-        case 0x02425818: { /* free space: indata holds a pointer to the result */
-            /* { maxClusters, freeClusters, maxSectors, sectorSize,
-             *   sectorsPerCluster }: a 2 GB stick with 1 GB free in 32 KB
-             * clusters. */
+        case 0x02425818: {
+
             uint32_t r = in ? psp_read32(in) : 0;
             if (!r) { psp_ret(ERR_EINVAL); return; }
             psp_write32(r + 0, 0x10000);
@@ -855,8 +930,6 @@ static void hle_Ioctl(void) {
     psp_ret(ERR_ENOTSUP);
 }
 
-/* ---- directories --------------------------------------------------------- */
-
 static void ms_dir_log(const char *guest, const char *what) {
     if (!g_ms_log || (strncmp(guest, "ms0:", 4) && strncmp(guest, "fatms0:", 7))) return;
     char line[700];
@@ -871,7 +944,7 @@ static void hle_Dopen(void) {
 
     for (int i = 0; i < MAX_DIRS; i++) {
         if (g_dir[i].used) continue;
-        if (g_iso && disc_rel(guest)) {         /* a directory of the disc image */
+        if (g_iso && disc_rel(guest)) {
             const char *rel = disc_rel(guest);
             char d[512];
             snprintf(d, sizeof d, "%s", rel);
@@ -890,10 +963,7 @@ static void hle_Dopen(void) {
             psp_ret((uint32_t)(i + 1));
             return;
         }
-        /* A slot that last listed the disc image still has `iso` set (Dclose
-         * only frees it): reads would list the image instead, end at once,
-         * and a memory-stick folder (PSP2i's DLC items, ms0:/PSP/GAME/<id>)
-         * looked empty whenever the game ran from an ISO. */
+
         memset(&g_dir[i], 0, sizeof g_dir[i]);
 #ifdef _WIN32
         char pattern[1088];
@@ -910,7 +980,6 @@ static void hle_Dopen(void) {
         const char *rel = disc_rel(guest);
         g_dir[i].is_disc = rel != NULL;
         snprintf(g_dir[i].disc, sizeof g_dir[i].disc, "%s", rel ? rel : "");
-        /* No trailing separator: entries are joined with one. */
         size_t dl = strlen(g_dir[i].disc);
         while (dl && (g_dir[i].disc[dl - 1] == '/' || g_dir[i].disc[dl - 1] == '\\')) g_dir[i].disc[--dl] = '\0';
         g_dir[i].used = 1;
@@ -922,8 +991,6 @@ static void hle_Dopen(void) {
     psp_ret(ERR_EMFILE);
 }
 
-/* Fill a SceIoDirent: an 88-byte SceIoStat, then char d_name[256], then
- * d_private and a pad word. */
 static void hle_Dread(void) {
     int32_t id = (int32_t)psp_arg(0) - 1;
     uint32_t dirent = psp_arg(1);
@@ -939,7 +1006,7 @@ static void hle_Dread(void) {
             dd->cursor++;
         } else {
             int k = dd->cursor - 2;
-            for (; k < g_numd; k++) {                /* the next entry whose folder is this one */
+            for (; k < g_numd; k++) {
                 const char *p = g_umd[k].path, *slash = strrchr(p, '/');
                 char parent[192];
                 snprintf(parent, sizeof parent, "%.*s", slash ? (int)(slash - p) : 0, p);
@@ -995,7 +1062,7 @@ static void hle_Dread(void) {
         g_ms_log(line);
     }
 
-    psp_ret(1);                       /* more entries may follow */
+    psp_ret(1);
 }
 
 static void hle_Dclose(void) {

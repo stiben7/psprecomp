@@ -1,44 +1,4 @@
-/* psprecomp — the GE's rendering pipeline: state, vertices, rasterization.
- *
- * ge.c walks display lists; every state command it meets is forwarded here and
- * stored as-is in a 256-entry register file -- which is what the hardware is:
- * a command's 24-bit argument *is* the register. Derived values (addresses,
- * formats, matrices) are computed from that file at draw time, so a game that
- * sets state in any order, or relies on a value set many lists ago, gets what
- * the hardware would give it.
- *
- * ## What is implemented
- *
- *  - Every vertex format: position/normal/texture/colour in 8/16/float, colour
- *    5650/5551/4444/8888, index buffers (8/16-bit), morph targets (weights
- *    applied).
- *  - Per-vertex stages (ge_vertex.c): skinning with up to 8 bone matrices,
- *    lighting (4 lights, directional/point/spot, ambient/diffuse/specular,
- *    material update), and generated texture coordinates (texture matrix
- *    projection and shade mapping).
- *  - Through mode (screen-space vertices) and transformed geometry: world,
- *    view and projection matrices, viewport scale/centre, the screen offset,
- *    clipping against the near side of the camera (w > 0), back-face culling.
- *  - Points, lines, line strips, triangles, strips, fans and sprites.
- *  - Texturing: 5650/5551/4444/8888, CLUT4/8/16/32 with the CLUT mode's shift,
- *    mask and start, DXT1/3/5 in the PSP's block layout, swizzled storage,
- *    repeat/clamp, nearest and bilinear filtering, level 0 of the mip chain;
- *    UV scale/offset in transformed mode.
- *  - Texture functions modulate/decal/blend/replace/add, RGB vs RGBA, colour
- *    doubling; flat and Gouraud shading; material colour for colourless
- *    vertices.
- *  - Clear mode, scissor, alpha test, depth test with the 16-bit depth buffer
- *    and depth write mask, blending (all factors, all equations, fixed
- *    colours), colour and alpha write masks; framebuffers in all four formats.
- *  - Block transfers (TRXKICK), which is how sceGuCopyImage uploads data.
- *
- * ## What is not, and is counted instead
- *
- * Fog, stencil test, colour test, logic ops, dithering, curved
- * surfaces (Bezier/spline patches) and mip levels above 0. When a draw enables
- * one of these it still draws (without that stage), and the feature is counted
- * in psp_gpu_dump_stats() so a wrong-looking frame can be attributed.
- */
+
 
 #include "psprecomp/hle.h"
 #include "psprecomp/render.h"
@@ -53,22 +13,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ---- the register file ------------------------------------------------------ */
-
-static uint32_t R[256];                  /* last argument written per command */
+static uint32_t R[256];
 static float    g_world[12], g_view[12], g_proj[16], g_tgen[12];
 static float    g_bone[8 * 12];
 static uint32_t g_world_i, g_view_i, g_proj_i, g_tgen_i, g_bone_i;
-static uint8_t  g_clut[1024];            /* the CLUT cache, filled by CLOAD */
-static uint64_t g_clut_hash;             /* FNV-1a of g_clut, updated by CLOAD */
+static uint8_t  g_clut[1024];
+static uint64_t g_clut_hash;
 static uint64_t g_pixels;
-/* Profiling counters (rasterizer workload). */
 static uint64_t c_tested, c_shaded, c_textured, c_linear, c_sprite_px, c_tri_px, c_blend, c_clear;
 
 static uint64_t g_unsup_light, g_fog_draws, g_unsup_stencil, g_unsup_ctest,
                 g_unsup_logic, g_unsup_patch, g_clipped, g_culled, g_prims, g_texdraws;
 
-/* A GE float argument is the top 24 bits of an IEEE single. */
 static float ge_float(uint32_t arg) {
     uint32_t b = arg << 8;
     float f;
@@ -86,33 +42,42 @@ void psp_gpu_reset(void) {
     g_world_i = g_view_i = g_proj_i = g_tgen_i = g_bone_i = 0;
     memset(g_clut, 0, sizeof g_clut);
     g_clut_hash = 0;
-    /* Defaults where a zero register would be unusable rather than merely
-     * unset: 8888 framebuffer, identity matrices, a full-screen scissor and
-     * always-passing tests. Every game sets these explicitly. */
+
     R[0xD2] = 3;
     g_world[0] = g_world[4] = g_world[8] = 1.0f;
     g_view[0] = g_view[4] = g_view[8] = 1.0f;
     g_proj[0] = g_proj[5] = g_proj[10] = g_proj[15] = 1.0f;
     R[0xD4] = 0;
     R[0xD5] = 479 | (271u << 10);
-    R[0xDB] = 1;                         /* alpha test: always */
-    R[0xDE] = 1;                         /* depth test: always */
+    R[0xDB] = 1;
+    R[0xDE] = 1;
     g_unsup_light = g_fog_draws = g_unsup_stencil = g_unsup_ctest = 0;
     g_unsup_logic = g_unsup_patch = g_clipped = g_culled = g_prims = g_texdraws = 0;
     g_pixels = 0;
 }
 
-/* ---- memory access ----------------------------------------------------------- */
+static const uint8_t *g_ovl;
+static uint32_t g_ovl_base, g_ovl_len;
 
-static uint8_t *mem(uint32_t addr, uint32_t len) { return (uint8_t *)psp_mem_ptr(addr, len); }
+void psp_gpu_set_overlay(uint32_t base, uint32_t len, const uint8_t *p) {
+    g_ovl_len = 0;
+    g_ovl = p;
+    g_ovl_base = base & PSP_ADDR_MASK;
+    g_ovl_len = p ? len : 0;
+}
+
+static uint8_t *mem(uint32_t addr, uint32_t len) {
+    if (g_ovl_len) {
+        const uint32_t o = (addr & PSP_ADDR_MASK) - g_ovl_base;
+        if (o < g_ovl_len && len <= g_ovl_len - o) return (uint8_t *)(uintptr_t)(g_ovl + o);
+    }
+    return (uint8_t *)psp_mem_ptr(addr, len);
+}
 
 static uint32_t rd32(uint32_t a) { uint8_t *p = mem(a, 4); uint32_t v = 0; if (p) memcpy(&v, p, 4); return v; }
 static uint16_t rd16(uint32_t a) { uint8_t *p = mem(a, 2); uint16_t v = 0; if (p) memcpy(&v, p, 2); return v; }
 static uint8_t  rd8 (uint32_t a) { uint8_t *p = mem(a, 1); return p ? *p : 0; }
 
-/* ---- colours ----------------------------------------------------------------- */
-
-/* Colours travel as 0xAABBGGRR, the PSP's own 8888 layout. */
 static uint32_t c5650(uint16_t p) {
     uint32_t r = p & 0x1F, g = (p >> 5) & 0x3F, b = (p >> 11) & 0x1F;
     return 0xFF000000u | (((b << 3) | (b >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((r << 3) | (r >> 2));
@@ -138,8 +103,6 @@ static uint16_t encode16(int fmt, uint32_t c) {
     }
 }
 
-/* ---- textures ---------------------------------------------------------------- */
-
 static uint32_t tex_addr(int lvl) {
     return (R[0xA0 + lvl] & 0xFFFFF0u) | ((R[0xA8 + lvl] & 0x0F0000u) << 8);
 }
@@ -157,28 +120,20 @@ static uint32_t clut_lookup(uint32_t index) {
     return decode16(fmt, v);
 }
 
-/* Byte offset of texel (x, y) for a format of `bpp` bits in a buffer of
- * `bufw` texels, honouring the swizzled layout (16-byte x 8-row blocks). */
 static uint32_t texel_offset(uint32_t x, uint32_t y, uint32_t bufw, int bpp, int swizzled) {
     uint32_t row_bytes = bufw * (uint32_t)bpp / 8;
-    uint32_t xb = x * (uint32_t)bpp / 8;              /* byte column (bpp 4 => half bytes) */
+    uint32_t xb = x * (uint32_t)bpp / 8;
     if (!swizzled) return y * row_bytes + xb;
     uint32_t blocks_per_row = row_bytes / 16 ? row_bytes / 16 : 1;
     uint32_t bx = xb / 16, by = y / 8;
     return (by * blocks_per_row + bx) * 128 + (y % 8) * 16 + (xb % 16);
 }
 
-/* A DXT endpoint colour: 565 with RED IN THE HIGH BITS (the S3TC layout) --
- * unlike the GE's 5650 texel format (c5650, red in the low bits), which
- * swapped red and blue on every DXT texture (PSP2i's lobby billboard).
- * Widened to 8 bits as c5650 does, the top bits repeated into the low. */
 static uint32_t dxt565(uint16_t c) {
     const uint32_t r = (c >> 11) & 0x1F, g = (c >> 5) & 0x3F, b = c & 0x1F;
     return 0xFF000000u | (((b << 3) | (b >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((r << 3) | (r >> 2));
 }
 
-/* DXT colour block in the PSP's layout: 4 bytes of 2-bit indices (one byte
- * per row), then two 565 colours. */
 static uint32_t dxt_color(uint32_t blk, uint32_t x, uint32_t y, int dxt1) {
     uint8_t lines = rd8(blk + y);
     uint16_t c0 = rd16(blk + 4), c1 = rd16(blk + 6);
@@ -199,7 +154,7 @@ static uint32_t dxt_color(uint32_t blk, uint32_t x, uint32_t y, int dxt1) {
         for (int s = 0; s < 24; s += 8) out |= ((((a >> s) & 0xFF) + ((b >> s) & 0xFF)) / 2) << s;
         return out | 0xFF000000u;
     }
-    return 0;                                         /* transparent black */
+    return 0;
 }
 
 static uint32_t fetch_texel(uint32_t x, uint32_t y) {
@@ -211,22 +166,22 @@ static uint32_t fetch_texel(uint32_t x, uint32_t y) {
         return decode16(psm, rd16(base + texel_offset(x, y, bufw, 16, sw)));
     case 3:
         return rd32(base + texel_offset(x, y, bufw, 32, sw));
-    case 4: {                                         /* CLUT4 */
+    case 4: {
         uint8_t b = rd8(base + texel_offset(x, y, bufw, 4, sw));
         return clut_lookup((x & 1) ? (b >> 4) : (b & 0xF));
     }
     case 5: return clut_lookup(rd8(base + texel_offset(x, y, bufw, 8, sw)));
     case 6: return clut_lookup(rd16(base + texel_offset(x, y, bufw, 16, sw)));
     case 7: return clut_lookup(rd32(base + texel_offset(x, y, bufw, 32, sw)));
-    case 8: case 9: case 10: {                        /* DXT1 / 3 / 5 */
+    case 8: case 9: case 10: {
         uint32_t bsz = psm == 8 ? 8 : 16;
         uint32_t blk = base + ((y / 4) * (bufw / 4) + (x / 4)) * bsz;
         uint32_t c = dxt_color(blk, x & 3, y & 3, psm == 8);
-        if (psm == 9) {                               /* explicit 4-bit alpha after the colour */
+        if (psm == 9) {
             uint16_t row = rd16(blk + 8 + (y & 3) * 2);
             uint32_t a = (row >> ((x & 3) * 4)) & 0xF;
             c = (c & 0xFFFFFF) | ((a * 17) << 24);
-        } else if (psm == 10) {                       /* interpolated alpha after the colour */
+        } else if (psm == 10) {
             uint32_t a0 = rd8(blk + 14), a1 = rd8(blk + 15);
             uint64_t bits = (uint64_t)rd32(blk + 8) | ((uint64_t)rd16(blk + 12) << 32);
             uint32_t k = (uint32_t)((bits >> (((y & 3) * 4 + (x & 3)) * 3)) & 7), a;
@@ -249,12 +204,11 @@ static uint32_t wrap(int32_t v, uint32_t size, int clamp) {
     return (uint32_t)v & (size - 1);
 }
 
-/* Sample at texel-space (u, v). */
 static uint32_t sample(float u, float v) {
     c_textured++;
     const uint32_t w = tex_w(0), h = tex_h(0);
     const int cu = (int)(R[0xC7] & 1), cv = (int)((R[0xC7] >> 8) & 1);
-    const int linear = (int)((R[0xC6] >> 8) & 1);     /* magnification filter */
+    const int linear = (int)((R[0xC6] >> 8) & 1);
     if (linear) c_linear++;
     if (!linear) {
         return fetch_texel(wrap((int32_t)floorf(u), w, cu), wrap((int32_t)floorf(v), h, cv));
@@ -276,8 +230,6 @@ static uint32_t sample(float u, float v) {
     }
     return out;
 }
-
-/* ---- the fragment pipeline --------------------------------------------------- */
 
 uint64_t psp_gpu_pixels(void) { return g_pixels; }
 
@@ -301,12 +253,11 @@ static int cmp(int func, uint32_t a, uint32_t b) {
 
 static uint32_t mul8(uint32_t a, uint32_t b) { return (a * b + 127) / 255; }
 
-/* One blend factor applied to one channel value. */
 static uint32_t factor(int f, int is_src, uint32_t src, uint32_t dst, uint32_t fix, int ch) {
     uint32_t sa = src >> 24, da = dst >> 24;
     uint32_t other = ((is_src ? dst : src) >> ch) & 0xFF;
     switch (f) {
-    case 0:  return other;                      /* the other operand's colour */
+    case 0:  return other;
     case 1:  return 255 - other;
     case 2:  return sa;
     case 3:  return 255 - sa;
@@ -316,7 +267,7 @@ static uint32_t factor(int f, int is_src, uint32_t src, uint32_t dst, uint32_t f
     case 7:  return sa * 2 > 255 ? 0 : 255 - sa * 2;
     case 8:  return da * 2 > 255 ? 255 : da * 2;
     case 9:  return da * 2 > 255 ? 0 : 255 - da * 2;
-    default: return (fix >> ch) & 0xFF;          /* FIX */
+    default: return (fix >> ch) & 0xFF;
     }
 }
 
@@ -344,11 +295,11 @@ static uint32_t blend(uint32_t src, uint32_t dst) {
 }
 
 typedef struct {
-    float x, y, z;         /* screen space; z is depth 0..65535 */
-    float w;               /* 1/w for perspective correction (1 in through mode) */
-    float u, v;            /* texel space, already divided where needed */
-    float r, g, b, a;      /* 0..255 */
-    float fog;             /* fog factor 0..1 (1: no fog), see vertex_fog */
+    float x, y, z;
+    float w;
+    float u, v;
+    float r, g, b, a;
+    float fog;
 } vtx;
 
 static int g_clear, g_tex, g_through, g_fog;
@@ -359,8 +310,7 @@ static int g_sx0, g_sy0, g_sx1, g_sy1;
 static void setup_draw(void) {
     g_clear = (int)(R[0xD3] & 1);
     g_tex = !g_clear && (R[0x1E] & 1);
-    /* Fog (enable 0x1F): transformed vertices only -- through-mode
-     * coordinates have no view space to measure distance in. */
+
     g_fog = !g_clear && !g_through && (R[0x1F] & 1);
     g_fb = fb_addr(); g_fbw = fb_w();
     g_zb = zb_addr(); g_zbw = zb_w();
@@ -388,7 +338,7 @@ static void fragment(int x, int y, float z, uint32_t color) {
     uint8_t *zp = g_zbw ? mem(g_zb + (uint32_t)(y * (int)g_zbw + x) * 2, 2) : NULL;
 
     if (g_clear) {
-        const uint32_t which = R[0xD3] >> 8;           /* 1 colour, 2 alpha/stencil, 4 depth */
+        const uint32_t which = R[0xD3] >> 8;
         uint32_t old = bpp == 4 ? *(uint32_t *)p : decode16(g_psm, *(uint16_t *)p);
         uint32_t out = old;
         if (which & 1) out = (out & 0xFF000000u) | (color & 0xFFFFFFu);
@@ -401,17 +351,16 @@ static void fragment(int x, int y, float z, uint32_t color) {
     }
 
     if (R[0x21] & 1) c_blend++;
-    if ((R[0x22] & 1)) {                               /* alpha test */
+    if ((R[0x22] & 1)) {
         uint32_t t = R[0xDB], mask = (t >> 16) & 0xFF;
         if (!cmp((int)t, (color >> 24) & mask, ((t >> 8) & 0xFF) & mask)) return;
     }
-    if ((R[0x23] & 1) && zp) {                         /* depth test */
+    if ((R[0x23] & 1) && zp) {
         if (!cmp((int)R[0xDE], zv, *(uint16_t *)zp)) return;
     }
     uint32_t dst = bpp == 4 ? *(uint32_t *)p : decode16(g_psm, *(uint16_t *)p);
     uint32_t out = (R[0x21] & 1) ? blend(color, dst) : color;
 
-    /* Write masks: set bits are preserved from the destination. */
     uint32_t mask = (R[0xE8] & 0xFFFFFF) | ((R[0xE9] & 0xFF) << 24);
     out = (out & ~mask) | (dst & mask);
     if (bpp == 4) *(uint32_t *)p = out; else *(uint16_t *)p = encode16(g_psm, out);
@@ -419,9 +368,6 @@ static void fragment(int x, int y, float z, uint32_t color) {
     g_pixels++;
 }
 
-/* Fog: rgb = fog colour (0xCF) + (rgb - fog colour) * factor, after
- * texturing; alpha is left as it is. The order and the mix are OpenGL ES
- * 1.1's (texture, then fog). */
 static inline uint32_t fog_out(const vtx *f, uint32_t c) {
     if (!g_fog) return c;
     const float k = f->fog >= 0.0f ? (f->fog <= 1.0f ? f->fog : 1.0f) : 0.0f;
@@ -434,7 +380,6 @@ static inline uint32_t fog_out(const vtx *f, uint32_t c) {
     return out;
 }
 
-/* Combine the interpolated colour with the texture. */
 static uint32_t shade(const vtx *f, float u, float v) {
     c_shaded++;
     uint32_t cr = (uint32_t)f->r, cg = (uint32_t)f->g, cb = (uint32_t)f->b, ca = (uint32_t)f->a;
@@ -445,17 +390,17 @@ static uint32_t shade(const vtx *f, float u, float v) {
     const int rgba = (int)((tf >> 8) & 1), dbl = (int)((tf >> 16) & 1);
     uint32_t r, g, b, a = ca;
     switch (tf & 7) {
-    case 0:                                             /* modulate */
+    case 0:
         r = mul8(cr, tr); g = mul8(cg, tg); b = mul8(cb, tb);
         if (rgba) a = mul8(ca, ta);
         break;
-    case 1:                                             /* decal */
+    case 1:
         if (rgba) {
             r = (tr * ta + cr * (255 - ta)) / 255; g = (tg * ta + cg * (255 - ta)) / 255;
             b = (tb * ta + cb * (255 - ta)) / 255;
         } else { r = tr; g = tg; b = tb; }
         break;
-    case 2: {                                           /* blend with the env colour */
+    case 2: {
         uint32_t e = R[0xCA];
         r = (cr * (255 - tr) + (e & 0xFF) * tr) / 255;
         g = (cg * (255 - tg) + ((e >> 8) & 0xFF) * tg) / 255;
@@ -463,11 +408,11 @@ static uint32_t shade(const vtx *f, float u, float v) {
         if (rgba) a = mul8(ca, ta);
         break;
     }
-    case 3:                                             /* replace */
+    case 3:
         r = tr; g = tg; b = tb;
         if (rgba) a = ta;
         break;
-    default:                                            /* add */
+    default:
         r = cr + tr; g = cg + tg; b = cb + tb;
         if (rgba) a = mul8(ca, ta);
         break;
@@ -479,8 +424,6 @@ static uint32_t shade(const vtx *f, float u, float v) {
     return fog_out(f, (a << 24) | (b << 16) | (g << 8) | r);
 }
 
-/* ---- primitives ---------------------------------------------------------------- */
-
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 static void ref_sprite(const vtx *a, const vtx *b) {
@@ -488,8 +431,7 @@ static void ref_sprite(const vtx *a, const vtx *b) {
     float y0 = a->y < b->y ? a->y : b->y, y1 = a->y > b->y ? a->y : b->y;
     int ix0 = clampi((int)ceilf(x0 - 0.5f), 0, 511), ix1 = clampi((int)ceilf(x1 - 0.5f), 0, 512);
     int iy0 = clampi((int)ceilf(y0 - 0.5f), 0, 511), iy1 = clampi((int)ceilf(y1 - 0.5f), 0, 512);
-    /* Texture coordinates run from the first vertex's corner to the second's;
-     * colour and depth are the second vertex's (flat). */
+
     const vtx *L = a->x <= b->x ? a : b, *Rr = a->x <= b->x ? b : a;
     const vtx *T = a->y <= b->y ? a : b, *B = a->y <= b->y ? b : a;
     float du = (x1 > x0) ? (Rr->u - L->u) / (x1 - x0) : 0;
@@ -504,11 +446,6 @@ static void ref_sprite(const vtx *a, const vtx *b) {
     }
 }
 
-/* Edge-function triangle fill, sampling at pixel centres with a top-left rule
- * so shared edges are drawn exactly once. Attributes are interpolated
- * perspective-correctly through 1/w (w is 1 in through mode, where this
- * reduces to affine). Colour is flat (the last vertex's) unless Gouraud
- * shading is on. */
 static void ref_tri(const vtx *a, const vtx *b, const vtx *c) {
     float area = (b->x - a->x) * (c->y - a->y) - (b->y - a->y) * (c->x - a->x);
     if (area == 0) return;
@@ -534,12 +471,11 @@ static void ref_tri(const vtx *a, const vtx *b, const vtx *c) {
             float w1 = (a->x - c->x) * (py - c->y) - (a->y - c->y) * (px - c->x);
             float w2 = (b->x - a->x) * (py - a->y) - (b->y - a->y) * (px - a->x);
             if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-            /* Top-left rule for pixels exactly on an edge. */
             if (w0 == 0 && !((c->y == b->y && c->x < b->x) || c->y < b->y)) continue;
             if (w1 == 0 && !((a->y == c->y && a->x < c->x) || a->y < c->y)) continue;
             if (w2 == 0 && !((b->y == a->y && b->x < a->x) || b->y < a->y)) continue;
             float l0 = w0 / area, l1 = w1 / area, l2 = w2 / area;
-            float q = l0 * a->w + l1 * b->w + l2 * c->w;      /* interpolated 1/w */
+            float q = l0 * a->w + l1 * b->w + l2 * c->w;
             float p0 = l0 * a->w / q, p1 = l1 * b->w / q, p2 = l2 * c->w / q;
             vtx f;
             f.z = l0 * a->z + l1 * b->z + l2 * c->z;
@@ -575,36 +511,8 @@ static void raster_line(const vtx *a, const vtx *b) {
     }
 }
 
-/* ---- the fast path -------------------------------------------------------------
- *
- * The functions above are the reference: each pixel re-reads its state from the
- * register file and every memory access goes through psp_mem_ptr's region and
- * bounds checks. That is clear and it is slow -- the title screen of PSP2i
- * shades about 1.3 million fragments a frame, and at that rate those checks
- * were most of the frame.
- *
- * The fast path computes exactly the same thing. It resolves the draw's state
- * once per primitive (fast_setup) -- including host pointers for the colour
- * buffer, depth buffer and texture, each bounds-checked once for its whole
- * extent -- and then runs the same per-pixel arithmetic, in the same order, so
- * results are bit-identical. Where an extent check fails (a texture straddling
- * the end of RAM, say) or a format has no fast fetch (DXT), the draw falls back
- * to the reference path rather than guessing.
- *
- * PSP2I_GPU_VERIFY=1 renders every primitive through both paths from the same
- * VRAM snapshot and counts any byte that differs (verify_rasterize).
- */
+static int g_ref;
 
-static int g_ref;                        /* force the reference path */
-
-/* ---- parallel rows ----------------------------------------------------------------
- *
- * A draw's fast-path triangles and sprites are rasterized by several threads at
- * once, each taking the rows y with y % tl_n == tl_k. Every pixel is computed
- * by exactly the same code as before and rows never overlap, so the output is
- * unchanged; draw order is kept because every worker finishes a draw before the
- * next one starts. Counters are per worker (padded against false sharing) and
- * folded into the globals after each draw. */
 #ifdef _MSC_VER
 #  define GPU_TLS __declspec(thread)
 #else
@@ -625,31 +533,26 @@ static inline int first_row(int y0) {
     return y0 + r;
 }
 
-
-
 static struct {
-    int      ok;                         /* the fast path can draw this primitive */
+    int      ok;
     uint8_t *fb;  int bpp;  uint32_t fbw;
     uint8_t *zb;  uint32_t zbw;
-    int      tex_ok;                     /* texels can be fetched through tbase */
+    int      tex_ok;
     const uint8_t *tbase;
     uint32_t tw, th, bufw;
     int      tpsm, swz, cu, cv, linear;
-    uint32_t row_bytes;                  /* unswizzled pitch for this format */
+    uint32_t row_bytes;
     uint32_t clut_shift, clut_mask, clut_start;
-    uint32_t pal[512];                   /* the CLUT, decoded for this draw */
+    uint32_t pal[512];
 } F;
 
-/* Bytes spanned by texels (0..w-1, 0..h-1) of a `bpp`-bit texture with row
- * pitch `bufw`, in either layout: the furthest byte texel_offset can return,
- * plus the 4 bytes rd32 may read there. */
 static uint32_t tex_extent(uint32_t w, uint32_t h, uint32_t bufw, int bpp, int swz) {
     uint32_t a = texel_offset(w - 1, h - 1, bufw, bpp, swz);
     uint32_t b = texel_offset(w - 1, 0, bufw, bpp, swz);
     uint32_t c = texel_offset(0, h - 1, bufw, bpp, swz);
     uint32_t m = a > b ? a : b;
     if (c > m) m = c;
-    if (swz) {                                   /* any byte of the last block row */
+    if (swz) {
         uint32_t row_bytes = bufw * (uint32_t)bpp / 8;
         uint32_t bpr = row_bytes / 16 ? row_bytes / 16 : 1;
         uint32_t blk = ((h - 1) / 8 * bpr + bpr) * 128;
@@ -663,7 +566,6 @@ static void fast_setup(void) {
     if (g_ref || !g_fbw) return;
     F.bpp = g_psm == 3 ? 4 : 2;
     F.fbw = g_fbw;
-    /* Every pixel the scissor admits must be addressable. */
     uint32_t fb_bytes = ((uint32_t)g_sy1 * g_fbw + (uint32_t)g_sx1 + 1) * (uint32_t)F.bpp;
     F.fb = mem(g_fb, fb_bytes);
     if (!F.fb) return;
@@ -685,8 +587,7 @@ static void fast_setup(void) {
             F.tex_ok = F.tbase != NULL;
             F.row_bytes = F.bufw * (uint32_t)bpp_of[F.tpsm] / 8;
             if (F.tpsm >= 4) {
-                /* clut_lookup's arithmetic, split into the index (per texel)
-                 * and the decode (once per entry, here). */
+
                 const uint32_t m = R[0xC5];
                 const int fmt = (int)(m & 3);
                 F.clut_shift = (m >> 2) & 0x1F;
@@ -708,24 +609,17 @@ static inline uint32_t clut_index(uint32_t index) {
     return ((index >> F.clut_shift) & F.clut_mask) | F.clut_start;
 }
 
-/* (int32_t)floorf(f), without the library call. Exact for every input: in
- * range it is truncation corrected for negative fractions; out of range and
- * NaN both conversions produce INT32_MIN, as cvttss2si does. */
 static inline int32_t ifloor(float f) {
     int32_t i = (int32_t)f;
     if (i == INT32_MIN) return i;
     return (float)i > f ? i - 1 : i;
 }
 
-/* Byte offset of a texel: texel_offset, with the unswizzled case reduced to
- * a multiply-add on a precomputed pitch. */
 static inline uint32_t fast_offset(uint32_t x, uint32_t y, int bpp) {
     if (F.swz) return texel_offset(x, y, F.bufw, bpp, 1);
     return y * F.row_bytes + x * (uint32_t)bpp / 8;
 }
 
-/* fetch_texel through the cached pointer, with CLUT entries read from the
- * per-draw decoded palette. Same offsets, same decoding. */
 static inline uint32_t fast_texel(uint32_t x, uint32_t y) {
     if (!F.tex_ok) return fetch_texel(x, y);
     const uint8_t *t = F.tbase;
@@ -744,11 +638,6 @@ static inline uint32_t fast_texel(uint32_t x, uint32_t y) {
     }
 }
 
-/* sample(), with cached state. Bilinear filtering runs the reference's
- * per-channel arithmetic on all four channels at once: packed single
- * precision multiplies and adds are the same IEEE operations as the scalar
- * ones, in the same order, and truncation of these non-negative values is
- * the same conversion, so every channel comes out identical. */
 static inline uint32_t fast_sample(float u, float v) {
     WC.textured++;
     const uint32_t w = F.tw, h = F.th;
@@ -763,7 +652,6 @@ static inline uint32_t fast_sample(float u, float v) {
     uint32_t xa = wrap(x0, w, cu), xb = wrap(x0 + 1, w, cu);
     uint32_t ya = wrap(y0, h, cv), yb = wrap(y0 + 1, h, cv);
 #ifndef GPU_SSE2
-    /* the same arithmetic per channel, for hosts without SSE2 (arm64) */
     const uint32_t t0 = fast_texel(xa, ya), t1 = fast_texel(xb, ya), t2 = fast_texel(xa, yb), t3 = fast_texel(xb, yb);
     uint32_t out = 0;
     for (int sh = 0; sh < 32; sh += 8) {
@@ -792,7 +680,6 @@ static inline uint32_t fast_sample(float u, float v) {
 #endif
 }
 
-/* shade(), verbatim but for the sampler. */
 static inline uint32_t fast_shade(const vtx *f, float u, float v) {
     WC.shaded++;
     uint32_t cr = (uint32_t)f->r, cg = (uint32_t)f->g, cb = (uint32_t)f->b, ca = (uint32_t)f->a;
@@ -837,8 +724,6 @@ static inline uint32_t fast_shade(const vtx *f, float u, float v) {
     return fog_out(f, (a << 24) | (b << 16) | (g << 8) | r);
 }
 
-/* fragment(), for a pixel already known to be inside the scissor, with the
- * buffers addressed through the cached pointers. */
 static inline void fast_fragment(int x, int y, float z, uint32_t color) {
     const int bpp = F.bpp;
     uint8_t *p = F.fb + ((uint32_t)y * F.fbw + (uint32_t)x) * (uint32_t)bpp;
@@ -874,9 +759,6 @@ static inline void fast_fragment(int x, int y, float z, uint32_t color) {
     WC.pixels++;
 }
 
-/* ref_sprite, with the scissor applied to the loop bounds instead of per pixel
- * (fragment() discards those pixels, so the result is the same), and shading
- * only for pixels that can be written. */
 static void fast_sprite(const vtx *a, const vtx *b) {
     float x0 = a->x < b->x ? a->x : b->x, x1 = a->x > b->x ? a->x : b->x;
     float y0 = a->y < b->y ? a->y : b->y, y1 = a->y > b->y ? a->y : b->y;
@@ -898,10 +780,6 @@ static void fast_sprite(const vtx *a, const vtx *b) {
     }
 }
 
-/* ref_tri with the row-invariant halves of the edge functions hoisted out of
- * the inner loop. Each hoisted product is the same IEEE operation on the same
- * operands, so the edge values -- and the coverage they decide -- are
- * unchanged. The bounding box is already clipped to the scissor. */
 static void fast_tri(const vtx *a, const vtx *b, const vtx *c) {
     float area = (b->x - a->x) * (c->y - a->y) - (b->y - a->y) * (c->x - a->x);
     if (area == 0) return;
@@ -943,8 +821,7 @@ static void fast_tri(const vtx *a, const vtx *b, const vtx *c) {
             vtx f;
             f.z = l0 * a->z + l1 * b->z + l2 * c->z;
             if (!persp) {
-                /* Flat and untextured: nothing below reads the perspective
-                 * weights, so skip their three divisions. */
+
                 f.r = flat->r; f.g = flat->g; f.b = flat->b; f.a = flat->a;
                 WC.tri++;
                 fast_fragment(x, y, f.z, fast_shade(&f, 0, 0));
@@ -976,8 +853,6 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c) {
     if (F.ok) fast_tri(a, b, c); else ref_tri(a, b, c);
 }
 
-/* ---- vertices ------------------------------------------------------------------ */
-
 #define VT_TEX(v)     ((v) & 3)
 #define VT_COLOR(v)   (((v) >> 2) & 7)
 #define VT_NORMAL(v)  (((v) >> 5) & 3)
@@ -995,9 +870,6 @@ typedef struct {
 
 static int comp_size(int f) { return f == 1 ? 1 : f == 2 ? 2 : f == 3 ? 4 : 0; }
 
-/* Components appear in a fixed order -- weights, texture, colour, normal,
- * position -- each aligned to its own size; the vertex is aligned to its
- * largest component. */
 static void make_layout(uint32_t vt, layout *L) {
     static const int col_sz[8] = { 0, 0, 0, 0, 2, 2, 2, 4 };
     int off = 0, align = 1;
@@ -1013,11 +885,6 @@ static void make_layout(uint32_t vt, layout *L) {
     L->stride = (off + align - 1) & ~(align - 1);
 }
 
-/* Read one component as a float: through mode takes integers as they are,
- * transformed mode normalises the fixed-point formats -- signed (positions,
- * normals) and unsigned (texture, weights) alike -- by 2^7 or 2^15, so 8-bit
- * 0x80 / 16-bit 0x8000 is 1.0, so an unsigned weight of 0x80 expresses
- * exactly 1. */
 static float comp(uint32_t a, int fmt, int is_signed, int normalise) {
     switch (fmt) {
     case 1: { int v = is_signed ? (int8_t)rd8(a) : rd8(a); return normalise ? (float)v * (1.0f / 128.0f) : (float)v; }
@@ -1033,7 +900,6 @@ static void read_one(uint32_t base, uint32_t vt, const layout *L, raw_vertex *o)
     const int through = (int)VT_THROUGH(vt);
     const int morphs = (int)VT_MORPH(vt);
     memset(o, 0, sizeof *o);
-    /* Morph targets are stored back to back and blended by the morph weights. */
     for (int m = 0; m < morphs; m++) {
         uint32_t a = base + (uint32_t)(m * L->stride);
         float mw = morphs > 1 ? ge_float(R[0x2C + m]) : 1.0f;
@@ -1065,7 +931,6 @@ static void read_one(uint32_t base, uint32_t vt, const layout *L, raw_vertex *o)
         if (L->p_off >= 0) {
             int ps = comp_size((int)VT_POS(vt));
             for (int k = 0; k < 3; k++) {
-                /* Through-mode z is unsigned 16-bit; x and y are signed. */
                 int sg = !(through && k == 2);
                 o->pos[k] += mw * comp(a + (uint32_t)(L->p_off + k * ps), (int)VT_POS(vt), sg, !through);
             }
@@ -1073,9 +938,6 @@ static void read_one(uint32_t base, uint32_t vt, const layout *L, raw_vertex *o)
     }
 }
 
-/* World space to clip space: the view matrix (4x3, ge_vertex.c), then the
- * projection, a 4x4 kept column by column like the GE's other matrices
- * (element (row, column) at p[4 * column + row]); the input's w is 1. */
 static void to_clip(const float w[3], float clip[4]) {
     float v[3];
     psp_ge_mul43(g_view, w, v);
@@ -1089,21 +951,13 @@ static void to_clip(const float w[3], float clip[4]) {
     }
 }
 
-/* A vertex's fog factor from its world position. pspsdk's sceGuFog(near,
- * far, colour) sets FOG1 (0xCD) = far and FOG2 (0xCE) = 1 / (far - near);
- * with OpenGL ES 1.1's linear fog, f = (end - c) / (end - start), and c the
- * eye distance taken as -z in view space (the camera looks down -z, as
- * pspsdk's sceGumLookAt sets it up), that is f = (FOG1 + z_view) * FOG2,
- * clamped to 0..1. */
 static float vertex_fog(const float w[3]) {
     float v[3];
     psp_ge_mul43(g_view, w, v);
     const float f = (ge_float(R[0xCD]) + v[2]) * ge_float(R[0xCE]);
-    return f >= 0.0f ? (f <= 1.0f ? f : 1.0f) : 0.0f;  /* NaN (far == near) counts as fully fogged */
+    return f >= 0.0f ? (f <= 1.0f ? f : 1.0f) : 0.0f;
 }
 
-/* Clip space to screen pixels: viewport scale and centre, then the screen
- * offset (12.4 fixed point). */
 static void to_screen(const float clip[4], vtx *o) {
     float iw = 1.0f / clip[3];
     o->x = clip[0] * iw * ge_float(R[0x42]) + ge_float(R[0x45]) - (float)(R[0x4C] & 0xFFFF) / 16.0f;
@@ -1116,17 +970,12 @@ static void material_or_vertex(const raw_vertex *rv, vtx *o) {
     if (rv->has_color) {
         o->r = rv->rgba[0]; o->g = rv->rgba[1]; o->b = rv->rgba[2]; o->a = rv->rgba[3];
     } else {
-        /* No vertex colour: the material ambient colour and alpha. */
         uint32_t c = R[0x55], a = R[0x58] & 0xFF;
         o->r = (float)(c & 0xFF); o->g = (float)((c >> 8) & 0xFF); o->b = (float)((c >> 16) & 0xFF);
         o->a = (float)a;
     }
 }
 
-/* Texture coordinates in texels. Through mode supplies texels; transformed
- * mode supplies normalised coordinates scaled by UV scale/offset. The
- * division by w for perspective correction is undone by the rasterizer, so
- * coordinates are stored pre-multiplied by nothing here. */
 static void tex_coords(const raw_vertex *rv, vtx *o) {
     if (g_through) { o->u = rv->uv[0]; o->v = rv->uv[1]; return; }
     float su = ge_float(R[0x48]), sv = ge_float(R[0x49]);
@@ -1136,11 +985,6 @@ static void tex_coords(const raw_vertex *rv, vtx *o) {
     o->v = (rv->uv[1] * sv + ov) * (float)tex_h(0);
 }
 
-/* Generated texture coordinates, texture map modes 1 and 2 (mode 0 is
- * tex_coords). Mode 1 runs a source vector -- the model-space position, the
- * texture coordinates, or the (normalised) normal, by the projection mode --
- * through the texture matrix and divides by the third component; mode 2 is
- * shade mapping from two lights. Both take the UV scale but not the offset. */
 static void tex_gen(int mode, const raw_vertex *rv, const float wn[3], vtx *o) {
     float su = ge_float(R[0x48]), sv = ge_float(R[0x49]);
     if (su == 0 && sv == 0) { su = sv = 1.0f; }
@@ -1161,8 +1005,7 @@ static void tex_gen(int mode, const raw_vertex *rv, const float wn[3], vtx *o) {
         default: memcpy(src, rv->nrm, sizeof src); break;
         }
         psp_ge_mul43(g_tgen, src, t);
-        /* The GE divides per pixel; the vertex divide is exact while q is
-         * constant across the triangle, which is the common case (q = 1). */
+
         const float q = t[2] != 0.0f ? t[2] : 1.0f;
         uv[0] = t[0] / q;
         uv[1] = t[1] / q;
@@ -1171,11 +1014,8 @@ static void tex_gen(int mode, const raw_vertex *rv, const float wn[3], vtx *o) {
     o->v = uv[1] * sv * (float)tex_h(0);
 }
 
-/* ---- primitive assembly ---------------------------------------------------------- */
-
 typedef struct { vtx s; float clip[4]; } pvtx;
 
-/* Clip a triangle against w > EPS, then rasterize the pieces. */
 #define W_EPS 1e-5f
 
 static void lerp_clip(const pvtx *a, const pvtx *b, float t, pvtx *o) {
@@ -1187,13 +1027,11 @@ static void lerp_clip(const pvtx *a, const pvtx *b, float t, pvtx *o) {
     to_screen(o->clip, &o->s);
 }
 
-/* ---- hardware backend: collecting triangles ------------------------------------- */
-
 static const psp_gpu_backend *g_hw;
 void psp_gpu_set_backend(const psp_gpu_backend *be) { g_hw = be; }
 const psp_gpu_backend *psp_gpu_get_backend(void) { return g_hw; }
 
-static int g_collect;                    /* triangles go to g_hwv, not the rasterizer */
+static int g_collect;
 static psp_gpu_vertex *g_hwv;
 static int g_hwn, g_hwcap;
 static uint64_t g_hw_draws, g_hw_fallback;
@@ -1210,12 +1048,9 @@ static void hw_push(const vtx *s, const vtx *col) {
     o->x = s->x; o->y = s->y; o->z = s->z; o->rhw = s->w;
     o->u = s->u; o->v = s->v;
     o->r = col->r; o->g = col->g; o->b = col->b; o->a = col->a;
-    o->fog = s->fog;                    /* per vertex, also when the colour is flat */
+    o->fog = s->fog;
 }
 
-/* One triangle, to the software rasterizer or the hardware list. Flat shading
- * takes the colour ref_tri would: the third vertex after it orders the
- * triangle counter-clockwise. */
 static void tri_out(const vtx *a, const vtx *b, const vtx *c) {
     if (!g_collect) { raster_tri(a, b, c); return; }
     float area = (b->x - a->x) * (c->y - a->y) - (b->y - a->y) * (c->x - a->x);
@@ -1227,8 +1062,6 @@ static void tri_out(const vtx *a, const vtx *b, const vtx *c) {
     }
 }
 
-/* A sprite as two triangles: texture coordinates run corner to corner, and
- * colour and depth are the second vertex's, as in ref_sprite. */
 static void sprite_out(const vtx *a, const vtx *b) {
     if (!g_collect) { raster_sprite(a, b); return; }
     vtx v[4];
@@ -1241,22 +1074,9 @@ static void sprite_out(const vtx *a, const vtx *b) {
     hw_push(&v[1], b); hw_push(&v[3], b); hw_push(&v[2], b);
 }
 
-/* Back-face culling, by winding in screen space (the hardware culls after the
- * viewport transform, so a flipped viewport flips the winding as it should).
- *
- * The front-face register (0x9B) is 0 for counter-clockwise front faces and 1
- * for clockwise ones: sceGuFrontFace(GU_CCW) writes 0, GU_CW writes 1. This
- * used to be read the other way round, so every culled draw kept its back
- * faces and dropped its front ones -- PSP2i's character faces vanished from
- * the front and showed through the hair from behind, and floors seen from
- * above disappeared.
- *
- * Only vertices in front of the camera have screen positions, so the test
- * runs on the triangle after the w clip, never on one that still has a vertex
- * behind the camera (whose screen position is meaningless). */
 static int culled_area(float area) {
     if (!(R[0x1D] & 1)) return 0;
-    const int ccw = area < 0;                      /* screen y points down */
+    const int ccw = area < 0;
     const int front_is_ccw = !(R[0x9B] & 1);
     if (ccw == front_is_ccw) return 0;
     if (tl_k == 0) g_culled++;
@@ -1272,7 +1092,6 @@ static void emit_tri(const pvtx *a, const pvtx *b, const pvtx *c) {
         int in = (a->clip[3] > W_EPS) + (b->clip[3] > W_EPS) + (c->clip[3] > W_EPS);
         if (in == 0) { if (tl_k == 0) g_clipped++; return; }
         if (in < 3) {
-            /* Sutherland-Hodgman against the single plane w = EPS. */
             const pvtx *v[3] = { a, b, c };
             pvtx out[4];
             int n = 0;
@@ -1286,8 +1105,7 @@ static void emit_tri(const pvtx *a, const pvtx *b, const pvtx *c) {
                 }
             }
             if (tl_k == 0) g_clipped++;
-            /* The clipped polygon is planar and convex: one winding for all. */
-            float area2 = 0.0f;                    /* shoelace: twice the signed area */
+            float area2 = 0.0f;
             for (int i = 0; i < n; i++) {
                 const vtx *p = &out[i].s, *q = &out[(i + 1) % n].s;
                 area2 += p->x * q->y - q->x * p->y;
@@ -1303,16 +1121,12 @@ static void emit_tri(const pvtx *a, const pvtx *b, const pvtx *c) {
 
 static int g_null_backend(void) { return psp_render_current() == &psp_render_null; }
 
-/* Draw `count` vertices of primitive `type` from the current vertex (and
- * index) buffers. */
 static int   g_dump_req;
 static long  g_dump_flip = -1;
 static FILE *g_dump_file;
 
-/* Describe every draw of the next whole frame into `path` (F12 in the host
- * window). Same format as PSP2I_GE_DUMP_FLIP, which goes to stderr. */
 void psp_gpu_dump_next_frame(const char *path) {
-    if (g_dump_req) return;                      /* one at a time */
+    if (g_dump_req) return;
     g_dump_file = fopen(path, "w");
     if (!g_dump_file) { fprintf(stderr, "ge-dump: cannot write %s\n", path); return; }
     g_dump_req = 1;
@@ -1324,18 +1138,13 @@ FILE *psp_gpu_dump_out(void) {
     return g_dump_req && g_dump_file && g_dump_flip >= 0 && psp_display_flips() == (uint64_t)g_dump_flip ? g_dump_file : NULL;
 }
 
-/* PSP2I_GE_DUMP_FLIP=N: describe every draw of frame N (counted in display
- * flips) -- target, vertex format, primitive, texture, state, and for
- * transformed geometry the first vertices in clip space. */
 static void dump_draw(uint32_t type, uint32_t n, const pvtx *buf) {
     static long want = -2, want_vb = -2;
     if (want == -2) { const char *e = getenv("PSP2I_GE_DUMP_FLIP"); want = e ? atol(e) : -1; }
-    /* PSP2I_GE_DUMP_VBLANK=N: the first whole frame after vblank N (flip
-     * numbers drift with loading times; vblanks line up with --press). */
+
     if (want_vb == -2) { const char *e = getenv("PSP2I_GE_DUMP_VBLANK"); want_vb = e ? atol(e) : -1; }
     if (want_vb >= 0 && want < 0 && psp_sched_vblank_count() >= (uint64_t)want_vb)
         want = (long)psp_display_flips() + 1;
-    /* psp_gpu_dump_next_frame(): one frame on request, into a file. */
     if (g_dump_req) {
         if (g_dump_flip < 0) g_dump_flip = (long)psp_display_flips() + 1;
         if (psp_display_flips() > (uint64_t)g_dump_flip) {
@@ -1356,10 +1165,7 @@ static void dump_draw(uint32_t type, uint32_t n, const pvtx *buf) {
     if (g_tex)
         fprintf(out, " tex 0x%08X psm %u %ux%u bufw %u", tex_addr(0), R[0xC3] & 0xF, tex_w(0), tex_h(0), tex_bufw(0));
     fprintf(out, " scissor %d,%d-%d,%d\n", g_sx0, g_sy0, g_sx1, g_sy1);
-    /* The state that decides how a UI quad looks: texture function and env
-     * colour, blending and fixed colours, alpha test, colour test, write
-     * masks, material colour for colourless vertices, shading, CLUT mode,
-     * texture filter and wrap. */
+
     fprintf(out, "    state tfunc 0x%06X env 0x%06X blend 0x%06X fix %06X/%06X atest 0x%06X ctest %u "
                  "mask rgb %06X a %02X zmask %u mat 0x%06X/%02X shade %u clut 0x%06X tflt 0x%06X twrap 0x%06X\n",
             R[0xC9], R[0xCA] & 0xFFFFFF, R[0xDF], R[0xE0] & 0xFFFFFF, R[0xE1] & 0xFFFFFF, R[0xDB],
@@ -1392,23 +1198,11 @@ static void dump_draw(uint32_t type, uint32_t n, const pvtx *buf) {
     }
 }
 
-/* A PRIM count is 16 bits, so one buffer holds any primitive whole --
- * strips and fans never need stitching across batches. */
 static pvtx g_vbuf[65536];
 static int g_verify = -1;
 static void rasterize(uint32_t type, const pvtx *buf, uint32_t n);
 static void verify_rasterize(uint32_t type, const pvtx *buf, uint32_t n);
 static int hw_draw(uint32_t type, const pvtx *buf, uint32_t n);
-
-/* ---- transformed triangles with the vertex work on the GPU (render.h draw_tl) ----
- *
- * The per-vertex loop below -- decoding, skinning, the matrices, lighting,
- * texture coordinates -- was a third of the game thread in PSP2i's lobby.
- * For transformed triangles, strips and fans a backend with draw_tl does it
- * in its vertex shader instead: it gets the game's vertex bytes as they are,
- * the triangle list the CPU path would assemble (rasterize_rows' order), and
- * the GE state packed as render.h lays it out. Morphing, flat shading,
- * through mode, clear mode, points, lines and sprites keep the CPU path. */
 
 static void fill_hw_state(psp_gpu_state *st);
 static int g_gpu_tl = 1;
@@ -1416,12 +1210,11 @@ static uint64_t g_tl_draws, g_tl_refused;
 void psp_gpu_set_gpu_transform(int on) { g_gpu_tl = on != 0; }
 int  psp_gpu_gpu_transform(void) { return g_gpu_tl; }
 
-static uint32_t g_tlel[65536];           /* each element's vertex number */
+static uint32_t g_tlel[65536];
 
-/* psp_gpu_pos_override_add: blocks whose positions come from the host */
 typedef struct {
     uint32_t addr, end, stride; const float *pos;
-    uint8_t *re; int re_poff;            /* the block re-encoded with float positions, for vertices with that p_off */
+    uint8_t *re; int re_poff;
 } pos_over;
 static pos_over *g_po;
 static int g_npo, g_cappo, g_po_sorted = 1;
@@ -1430,7 +1223,6 @@ static int po_cmp(const void *x, const void *y) {
     const uint32_t a = ((const pos_over *)x)->addr, b = ((const pos_over *)y)->addr;
     return a < b ? -1 : a > b;
 }
-/* the block holding [a, a + len), or NULL (blocks do not overlap) */
 static pos_over *po_find(uint32_t a, uint32_t len) {
     if (!g_po_sorted) { qsort(g_po, (size_t)g_npo, sizeof *g_po, po_cmp); g_po_sorted = 1; }
     int lo = 0, hi = g_npo - 1, at = -1;
@@ -1462,9 +1254,8 @@ void psp_gpu_pos_override_clear(void) {
     for (int i = 0; i < g_npo; i++) free(g_po[i].re);
     g_npo = 0; g_po_sorted = 1;
 }
-static uint32_t g_tlidx[3 * 65536];      /* the triangle list */
+static uint32_t g_tlidx[3 * 65536];
 
-/* A GE 4x3 matrix (columns x, y, z, translation) as 3 rows of 4. */
 static void tl_rows43(float *u, const float *m) {
     for (int r = 0; r < 3; r++) {
         u[4 * r + 0] = m[r]; u[4 * r + 1] = m[3 + r]; u[4 * r + 2] = m[6 + r]; u[4 * r + 3] = m[9 + r];
@@ -1475,7 +1266,6 @@ static void tl_set(float *u, int row, float x, float y, float z, float w) {
     u[4 * row] = x; u[4 * row + 1] = y; u[4 * row + 2] = z; u[4 * row + 3] = w;
 }
 
-/* 1: drawn (or nothing to draw); 0: the CPU path should draw it. */
 static int tl_draw(uint32_t type, uint32_t n, uint32_t vaddr, uint32_t iaddr, uint32_t vt, const layout *L) {
     const int itype = (int)VT_INDEX(vt);
     uint32_t lo = 0xFFFFFFFFu, hi = 0;
@@ -1492,7 +1282,7 @@ static int tl_draw(uint32_t type, uint32_t n, uint32_t vaddr, uint32_t iaddr, ui
     }
     if (n < 3) return 1;
     const uint32_t nv = hi - lo + 1;
-    if (nv > 4 * n + 256) return 0;                 /* a few vertices of a large buffer: not worth the copy */
+    if (nv > 4 * n + 256) return 0;
     uint32_t stride = (uint32_t)L->stride;
     const uint32_t a0 = vaddr + lo * stride, base = a0 & ~3u;
     uint32_t mis = a0 - base;
@@ -1500,11 +1290,11 @@ static int tl_draw(uint32_t type, uint32_t n, uint32_t vaddr, uint32_t iaddr, ui
     const uint8_t *vp = mem(base, bytes);
     if (!vp) return 0;
     int p_off = L->p_off, host_block = 0;
-    if (g_npo && ((vt >> 7) & 3u) == 2u) {            /* host positions: the block with positions as floats */
+    if (g_npo && ((vt >> 7) & 3u) == 2u) {
         pos_over *o = po_find(a0, nv * stride);
         if (o && o->stride == stride && !((a0 - o->addr) % stride)) {
             const uint32_t po = ((uint32_t)L->p_off + 3u) & ~3u, ns = po + 12u, n_all = (o->end - o->addr) / stride;
-            if (o->re_poff != L->p_off) {                 /* encoded once (the block's data does not change) */
+            if (o->re_poff != L->p_off) {
                 const uint8_t *s = mem(o->addr, n_all * stride);
                 uint8_t *b = s ? (uint8_t *)realloc(o->re, (size_t)n_all * ns) : NULL;
                 if (b) {
@@ -1572,7 +1362,7 @@ static int tl_draw(uint32_t type, uint32_t n, uint32_t vaddr, uint32_t iaddr, ui
         tl_set(U, b + 6, li.spot_exp[l], li.spot_cut[l], 0, 0);
         lbits |= (uint32_t)((li.enabled[l] ? 1 : 0) | (li.type[l] << 1) | (li.comp[l] << 3)) << (8 * l);
     }
-    for (int s = 0; s < 2; s++) {                   /* psp_ge_shade_map's two lights */
+    for (int s = 0; s < 2; s++) {
         const int ls = (int)((R[0xC1] >> (8 * s)) & 3);
         float p[3];
         for (int c = 0; c < 3; c++) p[c] = ge_float(R[0x63 + ls * 3 + c]);
@@ -1597,16 +1387,14 @@ static int tl_draw(uint32_t type, uint32_t n, uint32_t vaddr, uint32_t iaddr, ui
     psp_gpu_tl tl;
     tl.vdata = vp; tl.vbytes = bytes; tl.idx = g_tlidx; tl.nidx = k; tl.nverts = nv;
     tl.u = U; tl.i = I;
-    tl.cull = (R[0x1D] & 1) ? (!(R[0x9B] & 1) ? 1 : 2) : 0;   /* culled_area(): CCW front drops area > 0 */
-    if (host_block) tl.cull = 0;                    /* host-built models are double-sided (glTF) */
+    tl.cull = (R[0x1D] & 1) ? (!(R[0x9B] & 1) ? 1 : 2) : 0;
+    if (host_block) tl.cull = 0;
     if (g_hw->draw_tl(&st, &tl) != 0) { g_tl_refused++; return 0; }
     g_tl_draws++;
     g_hw_draws++;
     return 1;
 }
 
-/* Host diagnostics: every draw's vertex address, count, vertex type, index
- * address and texture address (psp_gpu_set_prim_hook). */
 static void (*g_prim_hook)(uint32_t vaddr, uint32_t count, uint32_t vt, uint32_t iaddr, uint32_t tex);
 void psp_gpu_set_prim_hook(void (*fn)(uint32_t vaddr, uint32_t count, uint32_t vt, uint32_t iaddr, uint32_t tex)) { g_prim_hook = fn; }
 
@@ -1629,8 +1417,6 @@ void psp_gpu_prim(uint32_t type, uint32_t count, uint32_t vaddr, uint32_t iaddr)
     const int itype = (int)VT_INDEX(vt);
     const uint32_t n = count;
 
-    /* Transformed geometry: skinning (with a weight format), lighting and
-     * generated texture coordinates, all in ge_vertex.c. */
     const int skin = !g_through && L.w_off >= 0;
     const int lit = !g_through && (R[0x17] & 1);
     const int map_mode = g_through ? 0 : (int)(R[0xC0] & 3);
@@ -1658,7 +1444,7 @@ void psp_gpu_prim(uint32_t type, uint32_t count, uint32_t vaddr, uint32_t iaddr)
             else { memcpy(mp, rv.pos, sizeof mp); memcpy(mn, rv.nrm, sizeof mn); }
             psp_ge_mul43(g_world, mp, wp);
             if (lit || map_mode == 2) {
-                if (R[0x51] & 1) for (int k = 0; k < 3; k++) mn[k] = -mn[k];   /* reverse normals */
+                if (R[0x51] & 1) for (int k = 0; k < 3; k++) mn[k] = -mn[k];
                 psp_ge_mul33(g_world, mn, wn);
                 float l = sqrtf(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]);
                 if (l > 0) for (int k = 0; k < 3; k++) wn[k] /= l;
@@ -1680,14 +1466,11 @@ void psp_gpu_prim(uint32_t type, uint32_t count, uint32_t vaddr, uint32_t iaddr)
 
     dump_draw(type, n, buf);
     if (g_hw && !g_ref) { hw_draw(type, buf, n); return; }
-    /* PSP2I_GPU_VERIFY=N checks every Nth primitive (1 = all of them). */
     if (g_verify < 0) { const char *e = getenv("PSP2I_GPU_VERIFY"); g_verify = e ? (atoi(e) > 0 ? atoi(e) : 1) : 0; }
     static uint64_t nth;
     if (g_verify && nth++ % (uint64_t)g_verify == 0) verify_rasterize(type, buf, n);
     else rasterize(type, buf, n);
 }
-
-/* ---- the worker pool -------------------------------------------------------------- */
 
 static void rasterize_rows(uint32_t type, const pvtx *buf, uint32_t n);
 
@@ -1696,7 +1479,7 @@ static struct {
     const pvtx *buf;
     unsigned mxcsr;
 } g_job;
-static int g_nworkers = -1;              /* threads drawing, including the caller */
+static int g_nworkers = -1;
 static uint64_t g_parallel_draws, g_serial_draws;
 
 #ifdef _WIN32
@@ -1711,7 +1494,7 @@ static DWORD WINAPI raster_worker(LPVOID arg) {
         WaitForSingleObject(g_go[k], INFINITE);
         tl_k = k;
         tl_n = g_nworkers;
-        _mm_setcsr(g_job.mxcsr);        /* identical float behaviour to the caller */
+        _mm_setcsr(g_job.mxcsr);
         rasterize_rows(g_job.type, g_job.buf, g_job.n);
         InterlockedDecrement(&g_pending);
     }
@@ -1721,7 +1504,7 @@ static void pool_init(void) {
     const char *env = getenv("PSP2I_RENDER_THREADS");
     SYSTEM_INFO si;
     GetSystemInfo(&si);
-    int n = env ? atoi(env) : (int)si.dwNumberOfProcessors / 2;    /* physical cores, roughly */
+    int n = env ? atoi(env) : (int)si.dwNumberOfProcessors / 2;
     if (n < 1) n = 1;
     if (n > GPU_MAX_WORKERS) n = GPU_MAX_WORKERS;
     for (int k = 1; k < n; k++) {
@@ -1747,8 +1530,6 @@ static void pool_init(void) { g_nworkers = 1; }
 static void run_parallel(uint32_t type, const pvtx *buf, uint32_t n) { rasterize_rows(type, buf, n); }
 #endif
 
-/* Rough pixel area of a primitive, to keep small draws on one thread where
- * waking the workers would cost more than it saves. */
 static uint32_t draw_area(uint32_t type, const pvtx *buf, uint32_t n) {
     float area = 0;
     uint32_t step = type == 6 ? 2 : 1;
@@ -1772,7 +1553,6 @@ static void fold_counters(void) {
     }
 }
 
-/* Rasterize an assembled primitive. */
 static void rasterize(uint32_t type, const pvtx *buf, uint32_t n) {
     fast_setup();
     if (g_nworkers < 0) pool_init();
@@ -1787,34 +1567,32 @@ static void rasterize(uint32_t type, const pvtx *buf, uint32_t n) {
     fold_counters();
 }
 
-/* Rasterize the rows of the primitive that belong to this worker (all rows
- * when tl_n is 1). Points and lines are never split. */
 static void rasterize_rows(uint32_t type, const pvtx *buf, uint32_t n) {
     switch (type) {
-    case 0:                                             /* points */
+    case 0:
         for (uint32_t i = 0; i < n; i++)
             if (buf[i].clip[3] > W_EPS)
                 fragment((int)buf[i].s.x, (int)buf[i].s.y, buf[i].s.z, shade(&buf[i].s, buf[i].s.u, buf[i].s.v));
         break;
-    case 1:                                             /* lines */
+    case 1:
         for (uint32_t i = 0; i + 1 < n; i += 2) raster_line(&buf[i].s, &buf[i + 1].s);
         break;
-    case 2:                                             /* line strip */
+    case 2:
         for (uint32_t i = 0; i + 1 < n; i++) raster_line(&buf[i].s, &buf[i + 1].s);
         break;
-    case 3:                                             /* triangles */
+    case 3:
         for (uint32_t i = 0; i + 2 < n; i += 3) emit_tri(&buf[i], &buf[i + 1], &buf[i + 2]);
         break;
-    case 4:                                             /* strip: alternate winding */
+    case 4:
         for (uint32_t i = 0; i + 2 < n; i++) {
             if (i & 1) emit_tri(&buf[i + 1], &buf[i], &buf[i + 2]);
             else       emit_tri(&buf[i], &buf[i + 1], &buf[i + 2]);
         }
         break;
-    case 5:                                             /* fan */
+    case 5:
         for (uint32_t i = 1; i + 1 < n; i++) emit_tri(&buf[0], &buf[i], &buf[i + 1]);
         break;
-    case 6:                                             /* sprites */
+    case 6:
         for (uint32_t i = 0; i + 1 < n; i += 2)
             if (buf[i].clip[3] > W_EPS && buf[i + 1].clip[3] > W_EPS)
                 sprite_out(&buf[i].s, &buf[i + 1].s);
@@ -1824,12 +1602,6 @@ static void rasterize_rows(uint32_t type, const pvtx *buf, uint32_t n) {
     }
 }
 
-
-/* PSP2I_GPU_VERIFY: draw the primitive with the reference path, keep the
- * result, restore VRAM, draw it again with the fast path, and compare. Every
- * byte the two disagree on is counted; the first few primitives that differ
- * are described. Drawing only ever writes VRAM (colour and depth buffers), so
- * comparing VRAM compares everything. */
 static uint64_t g_verify_prims, g_verify_bad_prims, g_verify_bad_bytes;
 
 static void verify_rasterize(uint32_t type, const pvtx *buf, uint32_t n) {
@@ -1872,8 +1644,6 @@ uint64_t psp_gpu_verify_report(FILE *out) {
     return g_verify_bad_prims;
 }
 
-/* ---- hardware backend: draw state and helpers ------------------------------------ */
-
 static void fill_hw_state(psp_gpu_state *st) {
     memset(st, 0, sizeof *st);
     st->fb_addr = g_fb; st->fb_stride = g_fbw; st->fb_fmt = g_psm;
@@ -1891,12 +1661,7 @@ static void fill_hw_state(psp_gpu_state *st) {
         k = k * 1099511628211ull ^ ((uint64_t)st->tex_psm << 1 | (uint64_t)st->tex_swz);
         k = k * 1099511628211ull ^ ((uint64_t)st->tex_w << 16 | st->tex_h);
         k = k * 1099511628211ull ^ st->tex_bufw;
-        /* CLUT formats: the CLUT mode AND the palette's contents. Without the
-         * contents a backend that validates a texture once per frame reused
-         * the first palette for every later draw of the same image that
-         * frame -- PSP2i recolours its CLUT4 UI atlas per element, so after
-         * its save flow changed the palette order, dialogue text came out
-         * black and the HUD frame, prompt boxes and highlights vanished. */
+
         if (st->tex_psm >= 4 && st->tex_psm <= 7) {
             k = k * 1099511628211ull ^ (R[0xC5] | 0x100000000ull);
             k = k * 1099511628211ull ^ g_clut_hash;
@@ -1920,7 +1685,7 @@ static void fill_hw_state(psp_gpu_state *st) {
 
 void psp_gpu_decode_texture(uint32_t *out) {
     const uint32_t w = tex_w(0), h = tex_h(0);
-    fast_setup();                                  /* cached texture pointer and palette */
+    fast_setup();
     for (uint32_t y = 0; y < h; y++)
         for (uint32_t x = 0; x < w; x++)
             out[y * w + x] = F.ok && g_tex ? fast_texel(x, y) : fetch_texel(x, y);
@@ -1952,18 +1717,9 @@ uint64_t psp_gpu_texture_hash(void) {
     return hsh;
 }
 
-/* Bytes of the colour buffer the scissor can reach (for coherence hooks). */
 static uint32_t fb_span(void) { return ((uint32_t)g_sy1 + 1) * g_fbw * (g_psm == 3 ? 4u : 2u); }
 static uint32_t zb_span(void) { return ((uint32_t)g_sy1 + 1) * g_zbw * 2u; }
 
-/* Points and lines for the hardware backend: every pixel the software
- * rasterizer would write (fragment() in rasterize_rows / raster_line, the
- * same DDA and the same per-pixel colour, depth and texture coordinates)
- * becomes a 1x1 quad on exactly that pixel. So the backend covers the same
- * pixels as the software rasterizer without the colour buffer leaving it: before,
- * every point or line draw read the whole target back, rasterized on the
- * CPU and re-uploaded it -- two pipeline stalls per frame while PSP2i's
- * player walks through the lobby. */
 static void pixel_out(const vtx *f, int x, int y, float z, float u, float v) {
     vtx q[4];
     for (int k = 0; k < 4; k++) {
@@ -2002,9 +1758,6 @@ static void collect_points_lines(uint32_t type, const pvtx *buf, uint32_t n) {
     }
 }
 
-/* Draw on the hardware backend. Returns 1 if handled. Draws the backend
- * refuses are rasterized in software against a VRAM the backend has
- * synchronised first and is told about afterwards. */
 static int hw_draw(uint32_t type, const pvtx *buf, uint32_t n) {
     if (type <= 2) {
         g_hwn = 0;
@@ -2033,24 +1786,8 @@ static int hw_draw(uint32_t type, const pvtx *buf, uint32_t n) {
     return 1;
 }
 
-/* ---- block transfer ------------------------------------------------------------- */
-
-/* A GE sync (sceGeDrawSync / sceGeListSync) is where a game may start
- * touching what the GE drew with the CPU -- the GE runs asynchronously on
- * the hardware, so no correct game reads or writes rendered VRAM before one.
- * With a hardware backend the newest pixels live in its render targets, not
- * in emulated VRAM, so make VRAM current now and have every target re-check
- * VRAM before its next draw (picking up whatever the CPU writes meanwhile).
- *
- * PSP2i copies 0xDC000 bytes of upper VRAM to RAM and back with plain loads
- * and stores around each save. Without this, D3D11 handed it stale VRAM: the
- * copy that comes back clobbered its UI atlas, and the HUD, prompt boxes and
- * menu highlights vanished (and dialogue text went black) until restart.
- * The software rasterizer draws into VRAM directly, so there it is a no-op. */
 void psp_gpu_cpu_sync(void) {
-    /* A backend that is coherent on access (psp_mem_set_vram_hook) syncs the
-     * bytes the CPU actually touches, when it touches them; flushing every
-     * target here cost a pipeline stall per sync, every frame. */
+
     if (!g_hw || g_hw->coherent_on_access) return;
     g_hw->sync_vram(PSP_VRAM_BASE, 0x200000u);
     g_hw->vram_written(PSP_VRAM_BASE, 0x200000u);
@@ -2065,27 +1802,16 @@ static void block_transfer(uint32_t arg) {
     uint32_t dx = R[0xEC] & 0x3FF, dy = (R[0xEC] >> 10) & 0x3FF;
     uint32_t w = (R[0xEE] & 0x3FF) + 1, h = ((R[0xEE] >> 10) & 0x3FF) + 1;
     if (g_hw) g_hw->sync_vram(src, ((sy + h) * sw) * (uint32_t)bpp);
-    /* The destination too: a backend render target over these bytes may be
-     * ahead of VRAM, and its next readback writes whole rows -- it would
-     * overwrite what this transfer stores. Flushing first makes VRAM hold
-     * both, and vram_written below has the target pick the result up.
-     * Without it PSP2i's save flow, which parks its UI atlas in VRAM inside
-     * the scene target's rows and copies it back afterwards, got stale
-     * pixels back on D3D11: HUD, prompt boxes and highlights vanished and
-     * dialogue text turned black for the rest of the session. */
+
     if (g_hw) g_hw->sync_vram(dst, ((dy + h) * dw) * (uint32_t)bpp);
     for (uint32_t y = 0; y < h; y++) {
         uint8_t *s = mem(src + ((sy + y) * sw + sx) * (uint32_t)bpp, w * (uint32_t)bpp);
-        uint8_t *d = mem(dst + ((dy + y) * dw + dx) * (uint32_t)bpp, w * (uint32_t)bpp);
+        uint8_t *d = (uint8_t *)psp_mem_ptr(dst + ((dy + y) * dw + dx) * (uint32_t)bpp, w * (uint32_t)bpp);
         if (s && d) memmove(d, s, w * (uint32_t)bpp);
     }
     if (g_hw) g_hw->vram_written(dst, ((dy + h) * dw) * (uint32_t)bpp);
 }
 
-/* ---- state commands -------------------------------------------------------------- */
-
-/* Store a state command. Matrix uploads, CLUT loads and transfers act on the
- * write; everything else is read back from R[] when drawing. */
 void psp_gpu_cmd(uint32_t cmd, uint32_t arg) {
     R[cmd & 0xFF] = arg;
     switch (cmd) {
@@ -2099,14 +1825,12 @@ void psp_gpu_cmd(uint32_t cmd, uint32_t arg) {
     case 0x3F: g_proj[g_proj_i] = ge_float(arg); g_proj_i = (g_proj_i + 1) % 16; break;
     case 0x40: g_tgen_i = arg % 12; break;
     case 0x41: g_tgen[g_tgen_i] = ge_float(arg); g_tgen_i = (g_tgen_i + 1) % 12; break;
-    case 0xC4: {                                        /* CLOAD: copy CLUT entries now */
+    case 0xC4: {
         uint32_t n = (arg & 0x3F) * 32;
         uint32_t src = (R[0xB0] & 0xFFFFF0u) | ((R[0xB1] & 0x0F0000u) << 8);
         uint8_t *p = mem(src, n);
         if (p && n <= sizeof g_clut) memcpy(g_clut, p, n);
-        /* Hash the palette now, so the texture key can carry it (see
-         * fill_hw_state): one CLUT4/8 image drawn with different palettes is
-         * a different texture to a backend's cache. */
+
         uint64_t h = 0xCBF29CE484222325ull;
         for (size_t i = 0; i < sizeof g_clut; i++) h = (h ^ g_clut[i]) * 1099511628211ull;
         g_clut_hash = h;
@@ -2144,8 +1868,6 @@ void psp_gpu_dump_stats(FILE *out) {
                 (unsigned long long)g_unsup_logic, (unsigned long long)g_unsup_patch);
 }
 
-/* Bytes one PRIM of `count` vertices consumes, for the auto-advancing vertex
- * and index pointers. */
 uint32_t psp_gpu_vertex_bytes(uint32_t count) {
     layout L;
     make_layout(R[0x12], &L);

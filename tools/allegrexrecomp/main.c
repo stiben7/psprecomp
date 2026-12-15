@@ -1,14 +1,4 @@
-/* allegrexrecomp — command-line front end.
- *
- *   info    <file>                    identify and describe any layer of the stack
- *   ls      <file.iso>                list a disc image
- *   extract <file.iso> <match> <dir>  pull matching files out of a disc image
- *   dis     <file> [addr] [count]     disassemble Allegrex code
- *   cover   <file>                    decode-coverage report over an image
- *
- * Phase 1 stops at `dis` and `cover`; `emit` (the C generator) is phase 3.
- * See ROADMAP.md.
- */
+
 
 #include "container.h"
 #include "decode.h"
@@ -40,8 +30,6 @@ static int usage(void) {
     return 2;
 }
 
-/* ---- info ---------------------------------------------------------------- */
-
 static void print_iso_info(const char *path, FILE *f) {
     printf("format:   ISO9660 disc image\n");
 
@@ -56,7 +44,6 @@ static void print_iso_info(const char *path, FILE *f) {
         n = MAX_ISO_ENTRIES;
     }
 
-    /* PARAM.SFO is the disc's identity: DISC_ID, TITLE, firmware requirement. */
     for (int i = 0; i < n; i++) {
         if (entries[i].is_dir) continue;
         if (!strstr(entries[i].path, "PSP_GAME/PARAM.SFO")) continue;
@@ -72,7 +59,6 @@ static void print_iso_info(const char *path, FILE *f) {
         break;
     }
 
-    /* The boot chain is what a recomp run actually cares about. */
     printf("\nboot chain:\n");
     for (int i = 0; i < n; i++) {
         const char *p = entries[i].path;
@@ -97,8 +83,7 @@ static void print_pbp_info(const uint8_t *d, size_t len) {
         if (!pbp.size[i]) continue;
         printf("  %-10s  offset 0x%08X  size %10u",
                PBP_SEGMENT_NAMES[i], pbp.offset[i], pbp.size[i]);
-        /* Name the inner format so you can see at a glance whether the
-         * executable payload is encrypted before you try to decode it. */
+
         if (pbp.offset[i] + 16 <= len) {
             psp_format inner = psp_sniff(d + pbp.offset[i], 16);
             if (inner != FMT_UNKNOWN) printf("  [%s]", psp_format_name(inner));
@@ -110,9 +95,6 @@ static void print_pbp_info(const uint8_t *d, size_t len) {
         sfo_dump(d + pbp.offset[0], pbp.size[0], stdout);
     }
 
-    /* Recurse one level into the executable payload. DATA.PSP is where the
-     * actual module lives, and its header names the module and the key tag —
-     * the two things you need before you can decrypt or decode it. */
     if (pbp.size[6] && pbp.offset[6] + pbp.size[6] <= len) {
         const uint8_t *inner = d + pbp.offset[6];
         printf("\nDATA.PSP:\n");
@@ -180,9 +162,6 @@ static void print_elf_info(const uint8_t *d, size_t len) {
             printf("    exports     0x%08X..0x%08X\n", mi.ent_top, mi.ent_end);
             printf("    imports     0x%08X..0x%08X\n", mi.stub_top, mi.stub_end);
 
-            /* load_bias converts a module virtual address to a file offset.
-             * A PRX links at 0, so the bias is just the segment's file
-             * offset. */
             uint32_t bias = e.nsegments ? e.seg[0].offset - e.seg[0].addr : 0;
             uint32_t exp[512];
             int n = psp_collect_exports(d, len, &mi, bias, exp,
@@ -199,8 +178,6 @@ static int cmd_info(const char *path) {
     uint8_t head[16];
     size_t got = fread(head, 1, sizeof head, f);
 
-    /* ISO is the only format whose magic is not at offset 0. Probe sector 16
-     * directly rather than reading the whole (multi-gigabyte) image. */
     uint8_t pvd[8];
     int is_iso = 0;
     if (fseek(f, 16 * ISO_SECTOR, SEEK_SET) == 0 &&
@@ -227,7 +204,6 @@ static int cmd_info(const char *path) {
     case FMT_PSP: print_psp_info(b.data, b.size); break;
     case FMT_ELF: print_elf_info(b.data, b.size); break;
     case FMT_SCE:
-        /* ~SCE is a 0x40-byte shim; whatever follows is the real payload. */
         printf("format:   ~SCE wrapper\n");
         if (b.size > 0x40) {
             printf("  inner       %s\n", psp_format_name(psp_sniff(b.data + 0x40, 16)));
@@ -243,8 +219,6 @@ static int cmd_info(const char *path) {
     psp_blob_free(&b);
     return 0;
 }
-
-/* ---- ls / extract -------------------------------------------------------- */
 
 static int cmd_ls(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -282,8 +256,6 @@ static int cmd_extract(const char *path, const char *match, const char *outdir) 
     for (int i = 0; i < n; i++) {
         if (entries[i].is_dir || !strstr(entries[i].path, match)) continue;
 
-        /* Flatten the ISO path into a filename so nested entries with the same
-         * basename (SYSDIR/EBOOT.BIN vs SYSDIR/UPDATE/EBOOT.BIN) do not collide. */
         char flat[256];
         snprintf(flat, sizeof flat, "%s", entries[i].path + 1);
         for (char *p = flat; *p; p++) if (*p == '/') *p = '_';
@@ -304,9 +276,6 @@ static int cmd_extract(const char *path, const char *match, const char *outdir) 
     return found ? 0 : 1;
 }
 
-/* ---- dis / cover --------------------------------------------------------- */
-
-/* Locate the code to decode: an ELF's .text, or the whole blob if it is raw. */
 static int find_code(const psp_blob *b, const uint8_t **code, uint32_t *size, uint32_t *base) {
     psp_format fmt = psp_sniff(b->data, b->size < 16 ? b->size : 16);
 
@@ -329,7 +298,6 @@ static int find_code(const psp_blob *b, const uint8_t **code, uint32_t *size, ui
     if (fmt == FMT_PBP) {
         pbp_info p;
         if (pbp_parse(b->data, b->size, &p) == 0 && p.size[6]) {
-            /* DATA.PSP is segment 6. Recurse one level by re-sniffing it. */
             const uint8_t *inner = b->data + p.offset[6];
             psp_format ifmt = psp_sniff(inner, 16);
             if (ifmt == FMT_ELF) {
@@ -348,7 +316,6 @@ static int find_code(const psp_blob *b, const uint8_t **code, uint32_t *size, ui
         return -1;
     }
 
-    /* Raw code. Default the load base to the standard user-memory entry. */
     *code = b->data;
     *size = (uint32_t)b->size;
     *base = 0x08804000u;
@@ -390,10 +357,6 @@ static int cmd_dis(const char *path, uint32_t start, uint32_t count) {
     return 0;
 }
 
-/* Decode coverage over a whole image. This is the honest measure of how far
- * the decoder is from handling a real game: every unrecognised word is a
- * concrete gap, and VFPU words are counted separately because they are a known
- * partial area rather than an unknown one. */
 static int cmd_cover(const char *path) {
     psp_blob b;
     if (psp_blob_read(path, &b) != 0) { fprintf(stderr, "cannot read %s\n", path); return 1; }
@@ -428,9 +391,6 @@ static int cmd_cover(const char *path) {
     printf("unknown:  %llu (%.2f%%)  — decoder gaps, or data misread as code\n",
            (unsigned long long)bad, 100.0 * (double)bad / (double)total);
 
-    /* Top opcodes: a sanity check that we are looking at code at all. Real
-     * MIPS text is dominated by lw/sw/addiu/nop; a flat histogram means the
-     * extent is data. */
     printf("\ntop opcodes:\n");
     for (int rank = 0; rank < 12; rank++) {
         int best = -1;
@@ -447,11 +407,6 @@ static int cmd_cover(const char *path) {
     return 0;
 }
 
-/* ---- function discovery -------------------------------------------------- */
-
-/* Load a decrypted module and run discovery over it. On success the caller
- * owns both `b` (psp_blob_free) and `an` (a_analysis_free). Shared by `funcs`
- * and `emit`, which differ only in what they do with the result. */
 static int load_and_discover(const char *path, psp_blob *b, elf_info *e,
                              a_analysis *an, int *out_nseeds, int *out_nexports,
                              int *out_nptr, int *out_scanned) {
@@ -466,10 +421,7 @@ static int load_and_discover(const char *path, psp_blob *b, elf_info *e,
     }
 
     memset(an, 0, sizeof *an);
-    /* Walk the whole loaded image, not just .text: a module can place
-     * executable code outside it (C++ static initialisers, notably), and
-     * restricting the extent to .text makes that code invisible. The linear
-     * jal harvest stays confined to .text via scan_base/scan_size. */
+
     if (e->nsegments) {
         an->code = b->data + e->seg[0].offset;
         an->base = e->seg[0].addr;
@@ -484,26 +436,14 @@ static int load_and_discover(const char *path, psp_blob *b, elf_info *e,
     an->stub_addr = e->stub_addr;
     an->stub_size = e->stub_size;
     an->scan_calls = 1;
-    /* The whole loaded segment, so jump tables in .rodata/.data can be read. */
     if (e->nsegments) {
         an->image      = b->data + e->seg[0].offset;
         an->image_base = e->seg[0].addr;
         an->image_size = e->seg[0].filesz;
     }
 
-    /* Seeds come from three places, in increasing order of how much they find:
-     *
-     *   1. the module entry point
-     *   2. the export table — a library entry nothing internal calls is
-     *      unreachable from the entry point alone
-     *   3. R_MIPS_32 relocations pointing into .text — the stored function
-     *      pointers behind thread entries, callbacks and vtables, which no
-     *      control-flow scan can see
-     *
-     * (`jal` targets are harvested separately, inside discovery itself.) */
     const uint32_t bias = e->nsegments ? e->seg[0].offset - e->seg[0].addr : 0;
 
-    /* Size the buffer from an actual count rather than a guessed maximum. */
     int nptr_avail = psp_collect_pointer_seeds(b->data, b->size, e, bias, NULL, 0);
     int cap = 1 + 512 + nptr_avail;
     uint32_t *seeds = (uint32_t *)malloc((size_t)cap * sizeof *seeds);
@@ -525,11 +465,6 @@ static int load_and_discover(const char *path, psp_blob *b, elf_info *e,
     if (nptr > cap - nseeds) nptr = cap - nseeds;
     nseeds += nptr;
 
-    /* A statically linked module (ET_EXEC) has empty relocation sections — its
-     * addresses are absolute, so there is nothing for the loader to patch and
-     * nothing to enumerate. Fall back to recognising pointers by shape, which
-     * is a heuristic rather than a fact and is only used when enumeration
-     * genuinely had nothing to offer. */
     if (nptr == 0 && e->nsegments) {
         const elf_segment *s = &e->seg[0];
         uint32_t data_off = e->text_offset + e->text_size;
@@ -551,9 +486,6 @@ static int load_and_discover(const char *path, psp_blob *b, elf_info *e,
         }
     }
 
-    /* Code pointers built by lui/addiu in .text. Needed by static modules
-     * above all -- crt0 passes the main thread's entry this way -- but a
-     * relocatable module forms the same pairs, so it is not conditional. */
     {
         int avail = a_scan_code_pointers(an, NULL, 0);
         uint32_t *bigger = (uint32_t *)realloc(seeds, (size_t)(nseeds + avail + 1) * sizeof *seeds);
@@ -597,12 +529,7 @@ static int cmd_funcs(const char *path, int list) {
            scanned ? "scanned data pointers (heuristic)" : "relocation pointers");
     printf("\n");
     printf("functions:  %d\n", an.nfuncs);
-    /* `an.size` is the whole loaded image -- code plus .data plus .bss -- so
-     * dividing by it and calling the result "of .text" understates coverage by
-     * roughly six times. This module reported 14.18% while actually covering
-     * 92.2% of its executable range, which reads as a glaring hole in
-     * discovery and is not one. Report the executable extent when it is known,
-     * and say plainly which denominator was used. */
+
     if (an.text_size)
         printf("reached:    %u bytes (%.1f%% of .text, %u bytes)\n",
                an.bytes_reached, 100.0 * an.bytes_reached / an.text_size,
@@ -612,9 +539,6 @@ static int cmd_funcs(const char *path, int list) {
                an.bytes_reached, an.size ? 100.0 * an.bytes_reached / an.size : 0.0);
     printf("imports:    %d distinct firmware calls\n", an.nimports);
 
-    /* Which firmware libraries this module actually needs. This is the HLE
-     * work list: everything here has to exist before the game runs, and
-     * nothing outside it does. */
     if (e.modinfo_size) {
         psp_module_info mi2;
         if (psp_modinfo_parse(b.data, b.size, e.modinfo_offset, &mi2) == 0) {
@@ -624,7 +548,6 @@ static int cmd_funcs(const char *path, int list) {
             if (imp) {
                 nimp = psp_collect_imports(b.data, b.size, &mi2, bias, imp, nimp);
 
-                /* Count functions per library, preserving first-seen order. */
                 char libs[64][32];
                 int counts[64], nlibs = 0;
                 for (int i = 0; i < nimp; i++) {
@@ -658,8 +581,6 @@ static int cmd_funcs(const char *path, int list) {
     printf("indirect:   %d computed-jump sites; %d tables resolved -> %d targets\n",
            an.nindirects, an.ntables, an.ntable_targets);
 
-    /* The honest VFPU cost for this title: measured over discovered code, not
-     * over a segment that is mostly data. */
     printf("\nover discovered code:\n");
     printf("  instructions %llu\n", (unsigned long long)an.insns);
     printf("  vfpu         %llu (%.2f%%)\n", (unsigned long long)an.vfpu,
@@ -675,11 +596,6 @@ static int cmd_funcs(const char *path, int list) {
         if (!f->has_return) no_return++;
         if (f->has_indirect) with_indirect++;
 
-        /* A function's real size is the code in it. Its *extent* is the span
-         * from entry to the furthest address reached, which is larger when
-         * blocks are not contiguous. When extent runs far ahead of size the
-         * boundary is probably wrong, so those are counted rather than
-         * averaged away. */
         uint32_t code = f->insns * 4;
         uint32_t extent = f->end - f->start;
         if (extent > code * 2 + 64) scattered++;
@@ -710,10 +626,6 @@ static int cmd_funcs(const char *path, int list) {
     return 0;
 }
 
-/* ---- the emitter --------------------------------------------------------- */
-
-/* Lines of "0xADDR [0xWORD] [# comment]" -- hook list (one value) or
- * instruction fixes (address and replacement word). Returns the count. */
 static int read_addr_file(const char *path, uint32_t *out, int max, int pairs) {
     FILE *f = fopen(path, "r");
     if (!f) { fprintf(stderr, "cannot read %s\n", path); return -1; }
@@ -734,8 +646,6 @@ static int read_addr_file(const char *path, uint32_t *out, int max, int pairs) {
     return n;
 }
 
-/* Lines of "ID 0xADDR 0xWORD [# comment]": instructions with a run-time
- * alternative (emit_opts.sw_*). Returns the count, -1 on error. */
 static int read_switch_file(const char *path, uint32_t *addr, uint32_t *word, uint8_t *id, int max) {
     FILE *f = fopen(path, "r");
     if (!f) { fprintf(stderr, "cannot read %s\n", path); return -1; }
@@ -754,9 +664,6 @@ static int read_switch_file(const char *path, uint32_t *addr, uint32_t *word, ui
     return n;
 }
 
-/* --fps30 FILE: one per line, "L 0xADDR" (a load that reads the frame
- * timing at its 30 fps value) or "C 0xADDR" (a call run with 30 fps timing);
- * '#' starts a comment. Returns 0, or -1 on error. */
 static int read_fps30_file(const char *path, uint32_t *load, int *nload, uint32_t *call, int *ncall, int max) {
     FILE *f = fopen(path, "r");
     if (!f) { fprintf(stderr, "%s: cannot open\n", path); return -1; }
@@ -776,9 +683,6 @@ static int read_fps30_file(const char *path, uint32_t *load, int *nload, uint32_
     return 0;
 }
 
-/* --count FILE: one instruction address per line ("0xADDR", anything after
- * it and '#' comments ignored); sorted and deduplicated into v. Returns the
- * count, or -1 on error. */
 static int cmp_u32(const void *x, const void *y) {
     const uint32_t a = *(const uint32_t *)x, b = *(const uint32_t *)y;
     return a < b ? -1 : a > b;
@@ -812,10 +716,6 @@ static int cmd_emit(const char *path, const char *outdir, const char *prefix,
 
     if (load_and_discover(path, &b, &e, &an, NULL, NULL, NULL, NULL) != 0) return 1;
 
-    /* Instruction fixes: a replacement word per address, applied to the code
-     * before it is translated. For genuine bugs only, each justified in the
-     * fixes file; the control-flow analysis above is not redone, so a fix
-     * must not change control flow. */
     static uint32_t fixes[2 * 256];
     int nfix = fixes_path ? read_addr_file(fixes_path, fixes, 256, 1) : 0;
     if (nfix < 0) return 1;
@@ -836,9 +736,6 @@ static int cmd_emit(const char *path, const char *outdir, const char *prefix,
     if (e.modinfo_size && psp_modinfo_parse(b.data, b.size, e.modinfo_offset, &mi) == 0)
         module = mi.name;
 
-
-    /* The import table lets each generated thunk dispatch to the HLE layer by
-     * NID instead of merely trapping. */
     psp_import_entry *imp = NULL;
     int nimp = 0;
     if (e.modinfo_size) {
@@ -905,10 +802,7 @@ static int cmd_emit(const char *path, const char *outdir, const char *prefix,
     int rc = a_emit(&an, &o);
 
     if (rc == 0) {
-        /* The instructions the emitter could not translate are the honest
-         * measure of how far the output is from running. They are traps, not
-         * silence, so they will announce themselves — but knowing the count
-         * up front is better than discovering it one crash at a time. */
+
         printf("\n%llu of %llu instructions are VFPU and emit as traps (%.2f%%).\n",
                (unsigned long long)an.vfpu, (unsigned long long)an.insns,
                an.insns ? 100.0 * (double)an.vfpu / (double)an.insns : 0.0);
@@ -919,8 +813,6 @@ static int cmd_emit(const char *path, const char *outdir, const char *prefix,
     psp_blob_free(&b);
     return rc == 0 ? 0 : 1;
 }
-
-/* ---- main ---------------------------------------------------------------- */
 
 int main(int argc, char **argv) {
     if (argc < 3) return usage();

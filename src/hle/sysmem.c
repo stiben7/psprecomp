@@ -1,16 +1,4 @@
-/* psprecomp — SysMemUserForUser.
- *
- * The PSP's user-memory allocator. A game asks for a block by size and
- * placement policy, gets back a UID, and turns that UID into an address with
- * sceKernelGetBlockHeadAddr. Nothing runs before this works: it is the first
- * thing almost every module does after start-up.
- *
- * Placement matters and is not a detail. A game that asks for PSP_SMEM_High
- * expects its block at the *top* of user memory, and engines rely on that to
- * keep long-lived allocations away from a low-end scratch heap. Treating every
- * request as "any free block" appears to work and then fragments in a way that
- * only shows up hours in.
- */
+
 
 #include "psprecomp/hle.h"
 
@@ -18,11 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Placement policies, as passed in the `type` argument. */
 #define PSP_SMEM_Low          0
 #define PSP_SMEM_High         1
 #define PSP_SMEM_Addr         2
-#define SCE_KERNEL_SMEM_LOWALIGNED   3   /* 3, 4: uOFW include/sysmem_user.h (MIT) */
+#define SCE_KERNEL_SMEM_LOWALIGNED   3
 #define SCE_KERNEL_SMEM_HIGHALIGNED  4
 
 #define MAX_BLOCKS 512
@@ -40,11 +27,8 @@ static mem_block g_block[MAX_BLOCKS];
 static uint32_t  g_next_uid;
 static uint32_t  g_heap_lo, g_heap_hi;
 
-/* Default user heap. Modules load at 0x08800000 and are a few megabytes, so
- * starting above them keeps the allocator from handing out memory the module
- * itself occupies. A host that knows its real layout should narrow this. */
 #define DEFAULT_HEAP_LO 0x08C00000u
-#define DEFAULT_HEAP_HI PSP_HOST_RAM_BASE      /* the console's RAM: the host keeps the rest */
+#define DEFAULT_HEAP_HI PSP_HOST_RAM_BASE
 
 void psp_sysmem_reset(void) {
     memset(g_block, 0, sizeof g_block);
@@ -55,9 +39,6 @@ void psp_sysmem_reset(void) {
 
 void psp_sysmem_init(void) { psp_sysmem_reset(); }
 
-/* The host knows where the module it loaded ends; the default range above
- * is only a guess at that. A module whose .data/.bss extends past the
- * default low bound would otherwise be handed out to the allocator. */
 void psp_sysmem_set_heap(uint32_t lo, uint32_t hi) {
     g_heap_lo = (lo + 0xFF) & ~0xFFu;
     g_heap_hi = hi & ~0xFFu;
@@ -75,7 +56,6 @@ static mem_block *alloc_slot(void) {
     return NULL;
 }
 
-/* Does [addr, addr+size) overlap anything already handed out? */
 static int overlaps(uint32_t addr, uint32_t size) {
     for (int i = 0; i < MAX_BLOCKS; i++) {
         if (!g_block[i].used) continue;
@@ -85,15 +65,11 @@ static int overlaps(uint32_t addr, uint32_t size) {
     return 0;
 }
 
-/* First fit walking up from the bottom of the heap. Blocks are few (a few
- * hundred at most) so a linear probe per candidate is fine and keeps the
- * bookkeeping to one array. */
 static uint32_t place_low(uint32_t size, uint32_t align) {
     uint32_t a = (g_heap_lo + align - 1) & ~(align - 1);
     while (a + size <= g_heap_hi) {
         if (!overlaps(a, size)) return a;
-        /* Skip past whatever is in the way rather than stepping by `align`,
-         * which on a full heap would be O(heap/align) probes per allocation. */
+
         uint32_t next = g_heap_hi;
         for (int i = 0; i < MAX_BLOCKS; i++) {
             if (!g_block[i].used) continue;
@@ -105,7 +81,6 @@ static uint32_t place_low(uint32_t size, uint32_t align) {
     return 0;
 }
 
-/* First fit walking down from the top. */
 static uint32_t place_high(uint32_t size, uint32_t align) {
     if (size > g_heap_hi - g_heap_lo) return 0;
     uint32_t a = (g_heap_hi - size) & ~(align - 1);
@@ -154,18 +129,13 @@ void psp_sysmem_release(uint32_t addr) {
         if (g_block[i].used && g_block[i].addr == addr) { g_block[i].used = 0; return; }
 }
 
-/* ---- the calls ----------------------------------------------------------- */
-
 static void hle_AllocPartitionMemory(void) {
 
-    /* (partitionid, name, type, size, addr) */
     uint32_t name_ptr = psp_arg(1);
     uint32_t type     = psp_arg(2);
     uint32_t size     = psp_arg(3);
     uint32_t want     = psp_arg(4);
 
-    /* The hardware allocator works in 256-byte granules. Rounding up matters:
-     * a game that allocates 100 bytes and then writes 256 is relying on it. */
     uint32_t rounded = (size + 0xFF) & ~0xFFu;
     if (rounded == 0) rounded = 0x100;
 
@@ -222,17 +192,9 @@ static void hle_GetBlockHeadAddr(void) {
     psp_ret(b ? b->addr : 0);
 }
 
-/* Version-reporting calls. These are advisory: the firmware records the value
- * and games do not read it back, so accepting and ignoring is correct rather
- * than merely convenient. */
 static void hle_SetCompiledSdkVersion(void) { psp_ret(SCE_KERNEL_ERROR_OK); }
 static void hle_SetCompilerVersion(void)    { psp_ret(SCE_KERNEL_ERROR_OK); }
 
-/* sceKernelPrintf is a game's own debug output, which makes it one of the most
- * valuable things to have working during bring-up -- it is the game telling you
- * what it thinks it is doing. Formatting is done here rather than passed to the
- * host printf because the arguments live in guest registers and, for %s, guest
- * memory. */
 static void hle_Printf(void) {
     char fmt[256];
     psp_str(psp_arg(0), fmt, sizeof fmt);
@@ -242,7 +204,6 @@ static void hle_Printf(void) {
         if (*p != '%') { fputc(*p, stderr); continue; }
         p++;
         if (!*p) break;
-        /* Skip flags/width/precision; we do not reproduce padding. */
         while (*p && strchr("-+ #0123456789.lhz", *p)) p++;
         switch (*p) {
         case 'd': case 'i': fprintf(stderr, "%d", (int32_t)psp_arg(argi++)); break;
@@ -264,19 +225,6 @@ static void hle_Printf(void) {
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
-/* ---- memory blocks (FW 6.xx) ----------------------------------------------
- *
- * Three SysMemUserForUser entry points that no name hashes to, so they are
- * registered unnamed. Their behaviour is established from this game's own
- * call sites rather than assumed (PSP2i, 0x08D5CCA8..0x08D5CFA0):
- *
- *     0xFE707FDF(name, type = 0, size, params = NULL) -> uid; blez = failure
- *     0xDB83A952(uid, &addr)   -> addr is then the destination of a memcpy
- *     0x50F61D8A(uid)          -> called when the block is retired
- *
- * which is an allocate / get-address / free triple over the same block
- * table the partition allocator uses. `type` follows the partition
- * allocator's placement codes (0 = low, 1 = high). */
 static void hle_AllocMemoryBlock(void) {
     uint32_t type = psp_arg(1), size = psp_arg(2);
     uint32_t rounded = (size + 0xFF) & ~0xFFu;
@@ -308,8 +256,6 @@ static void hle_FreeMemoryBlock(void) {
 
 static void hle_TotalFreeMemSize(void) { psp_ret(psp_sysmem_free()); }
 
-/* Largest single block that could be allocated right now: the widest gap
- * between allocated blocks inside the heap. */
 static int cmp_addr(const void *x, const void *y) {
     uint32_t a = *(const uint32_t *)x, b = *(const uint32_t *)y;
     return (a > b) - (a < b);
@@ -332,8 +278,7 @@ static void hle_MaxFreeMemSize(void) {
 }
 
 void psp_sysmem_register(void) {
-    /* NIDs are SHA-1(name)[0:4] little-endian; tests/test_hle.c verifies every
-     * pair below, so a mistyped NID cannot survive. */
+
     psp_hle_register(0x237DBD4F, "SysMemUserForUser", "sceKernelAllocPartitionMemory", hle_AllocPartitionMemory);
     psp_hle_register(0xB6D61D02, "SysMemUserForUser", "sceKernelFreePartitionMemory",  hle_FreePartitionMemory);
     psp_hle_register(0x9D9A5BA1, "SysMemUserForUser", "sceKernelGetBlockHeadAddr",     hle_GetBlockHeadAddr);
@@ -343,12 +288,9 @@ void psp_sysmem_register(void) {
     psp_hle_register(0xF919F628, "SysMemUserForUser", "sceKernelTotalFreeMemSize",     hle_TotalFreeMemSize);
     psp_hle_register(0xA291F107, "SysMemUserForUser", "sceKernelMaxFreeMemSize",       hle_MaxFreeMemSize);
 
-    /* Unnamed: see the memory-block note above for the evidence. */
     psp_hle_register_unnamed(0xFE707FDF, "SysMemUserForUser", hle_AllocMemoryBlock);
     psp_hle_register_unnamed(0xDB83A952, "SysMemUserForUser", hle_GetMemoryBlockAddr);
     psp_hle_register_unnamed(0x50F61D8A, "SysMemUserForUser", hle_FreeMemoryBlock);
-    /* Unnamed: crt0 calls it first thing with the literal 0x06030010 -- an SDK
-     * version, 6.03 -- exactly as it calls sceKernelSetCompiledSdkVersion on
-     * older SDKs. Recording the version is all the firmware does with it. */
+
     psp_hle_register_unnamed(0x1B4217BC, "SysMemUserForUser", hle_SetCompiledSdkVersion);
 }

@@ -1,12 +1,4 @@
-/* VFPU tests — synthetic data only.
- *
- * Two things get pinned here. The first is register addressing, because the
- * layout is what makes a matrix row and column alias correctly and everything
- * else is built on it. The second is prefix semantics: swizzle, constants,
- * negation, saturation and write masking, each consumed by exactly one
- * instruction. Ignoring a prefix produces silently wrong numbers, which is
- * the one failure mode this project has spent its whole life avoiding.
- */
+
 
 #include "psprecomp/vfpu.h"
 
@@ -33,21 +25,14 @@ static int failures;
 static void test_register_addressing(void) {
     int r[4];
 
-    /* A quad in matrix 0, column 0 is four consecutive rows: indices
-     * 0, 1, 2, 3 under the mtx*4 + col*32 + row layout. */
     int n = psp_vfpu_regs(0x00, 4, r);
     CHECK(n == 4, "a quad names four registers, got %d", n);
     CHECK(r[0] == 0 && r[1] == 1 && r[2] == 2 && r[3] == 3,
           "quad M000: got %d,%d,%d,%d", r[0], r[1], r[2], r[3]);
 
-    /* A single names exactly one. */
     n = psp_vfpu_regs(0x00, 1, r);
     CHECK(n == 1 && r[0] == 0, "single names one register");
 
-    /* The transpose bit (bit 5) walks the other axis. Column-major access of
-     * the same matrix must land on a *different* set of registers -- if it did
-     * not, transposing a matrix would be a no-op and every rotation would be
-     * wrong. */
     int rowwise[4], colwise[4];
     psp_vfpu_regs(0x00, 4, rowwise);
     psp_vfpu_regs(0x20, 4, colwise);
@@ -57,8 +42,6 @@ static void test_register_addressing(void) {
           "transposed quad strides by column: got %d,%d,%d,%d",
           colwise[0], colwise[1], colwise[2], colwise[3]);
 
-    /* Every index must stay inside the 128-register file, for every width and
-     * every possible field value. */
     for (uint32_t vreg = 0; vreg < 128; vreg++) {
         for (int size = 1; size <= 4; size++) {
             int idx[4];
@@ -77,7 +60,6 @@ static void test_register_addressing(void) {
 static void test_load_store(void) {
     const uint32_t AT = 0x08860000u;
 
-    /* Quad round-trip through guest memory. */
     float in[4] = { 1.5f, -2.25f, 3.75f, 0.5f };
     for (int i = 0; i < 4; i++) psp_write_f32(AT + (uint32_t)i * 4, in[i]);
 
@@ -90,8 +72,6 @@ static void test_load_store(void) {
     for (int i = 0; i < 4; i++)
         CHECK_F(psp_read_f32(AT + 64 + (uint32_t)i * 4), in[i], "sv.q lane");
 
-    /* Quad addresses are 16-byte aligned; a misaligned address is masked down
-     * rather than faulting, which is what the hardware does. */
     psp_lv_q(0x04, AT + 7);
     int r2[4];
     psp_vfpu_regs(0x04, 4, r2);
@@ -103,7 +83,6 @@ static void test_load_store(void) {
     CHECK_F(psp_cpu.v[r3[0]], in[1], "lv.s");
 }
 
-/* Load a quad register from an array, for the arithmetic tests. */
 static void set_quad(uint32_t vreg, const float f[4]) {
     int r[4];
     psp_vfpu_regs(vreg, 4, r);
@@ -122,7 +101,6 @@ static void test_arithmetic(void) {
     const float b[4] = { 5.0f, 6.0f, 7.0f, 8.0f };
     float out[4];
 
-    /* Three different matrices so vd, vs and vt do not alias. */
     set_quad(0x00, a);
     set_quad(0x04, b);
 
@@ -138,13 +116,11 @@ static void test_arithmetic(void) {
     get_quad(0x08, out);
     for (int i = 0; i < 4; i++) CHECK_F(out[i], b[i] - a[i], "vsub lane");
 
-    /* vdot collapses to one lane: 1*5 + 2*6 + 3*7 + 4*8 = 70. */
     psp_vdot(0x08, 0x00, 0x04, 4);
     int d[4];
     psp_vfpu_regs(0x08, 1, d);
     CHECK_F(psp_cpu.v[d[0]], 70.0f, "vdot");
 
-    /* vscl multiplies every lane by a scalar. */
     int s[4];
     psp_vfpu_regs(0x0C, 1, s);
     psp_cpu.v[s[0]] = 3.0f;
@@ -152,8 +128,6 @@ static void test_arithmetic(void) {
     get_quad(0x10, out);
     for (int i = 0; i < 4; i++) CHECK_F(out[i], a[i] * 3.0f, "vscl lane");
 
-    /* Destination aliasing a source must still be correct: every source lane
-     * has to be read before any destination lane is written. */
     set_quad(0x00, a);
     set_quad(0x04, b);
     psp_vadd(0x00, 0x00, 0x04, 4);
@@ -171,7 +145,6 @@ static void test_prefixes(void) {
 
     uint64_t before = psp_vfpu_trap_count();
 
-    /* Source swizzle: 0x55 reads lane 1 into every lane. */
     psp_vfpu_set_prefix(0, 0x00000055);
     CHECK(psp_vfpu_prefix_pending(), "prefix registers as pending");
     psp_vadd(0x08, 0x00, 0x04, 4);
@@ -180,13 +153,10 @@ static void test_prefixes(void) {
     CHECK(!psp_vfpu_prefix_pending(), "the prefix is consumed by one instruction");
     CHECK(psp_vfpu_trap_count() == before, "a prefixed op computes, it does not trap");
 
-    /* And only one: the next op is unprefixed. */
     psp_vadd(0x08, 0x00, 0x04, 4);
     get_quad(0x08, out);
     for (int i = 0; i < 4; i++) CHECK_F(out[i], a[i] + a[i], "prefix gone after one use");
 
-    /* Constants: cst bits set, swizzle 1 with abs clear selects 1.0; with abs
-     * set the same swizzle selects the high table entry 1/3. */
     psp_vfpu_set_prefix(1, 0x0000F055);
     psp_vadd(0x08, 0x00, 0x04, 4);
     get_quad(0x08, out);
@@ -196,14 +166,12 @@ static void test_prefixes(void) {
     get_quad(0x08, out);
     for (int i = 0; i < 4; i++) CHECK_F(out[i], a[i] + 1.0f / 3.0f, "vpfxt constant 1/3");
 
-    /* Negate lane 0 of s, identity swizzle elsewhere. */
     psp_vfpu_set_prefix(0, 0x000100E4);
     psp_vadd(0x08, 0x00, 0x04, 4);
     get_quad(0x08, out);
     CHECK_F(out[0], 0.0f, "vpfxs negate lane 0: -1 + 1");
     CHECK_F(out[1], 4.0f, "other lanes untouched");
 
-    /* Destination: saturate lane 0 to [0,1], mask lane 3. */
     const float keep = 42.0f;
     int d[4];
     psp_vfpu_regs(0x08, 4, d);
@@ -224,8 +192,7 @@ static void test_compare(void) {
     set_quad(0x00, a);
     set_quad(0x04, b);
 
-    psp_vcmp(1 /* EQ */, 0x00, 0x04, 4);
-    /* Lanes 0 and 3 are equal, so bits 0 and 3, plus "any" but not "all". */
+    psp_vcmp(1 , 0x00, 0x04, 4);
     CHECK((psp_cpu.vfpu_cc & 0xF) == 0x9,
           "vcmp EQ per-lane bits: got 0x%X", psp_cpu.vfpu_cc & 0xF);
     CHECK(psp_cpu.vfpu_cc & (1u << 4), "the any-lane bit is set");
@@ -235,7 +202,6 @@ static void test_compare(void) {
     CHECK(psp_cpu.vfpu_cc & (1u << 5), "comparing a vector to itself sets all-lanes");
 }
 
-/* Read/write a whole matrix through the same addressing the ops use. */
 static void set_matrix(uint32_t v, int n, const float m[4][4]) {
     const uint32_t mtx = (v >> 2) & 7;
     for (int c = 0; c < n; c++) {
@@ -257,11 +223,6 @@ static void test_matrix_ops(void) {
     psp_vfpu_reset();
     float m[4][4], out[4][4];
 
-    /* vmidt must produce a real identity: ones on the diagonal, zeros
-     * elsewhere. This is what catches the column-addressing bug -- a helper
-     * that walks rows while claiming to walk columns still writes four ones,
-     * just in the wrong places, so only checking the off-diagonal zeros
-     * distinguishes them. */
     psp_vmidt(0x00, 4);
     get_matrix(0x00, 4, out);
     for (int c = 0; c < 4; c++)
@@ -273,8 +234,6 @@ static void test_matrix_ops(void) {
     for (int c = 0; c < 4; c++)
         for (int r = 0; r < 4; r++) CHECK_F(out[c][r], 0.0f, "vmzero element");
 
-    /* vmmov must copy every element, including off-diagonal ones -- a
-     * diagonal-only copy would pass an identity round-trip. */
     for (int c = 0; c < 4; c++)
         for (int r = 0; r < 4; r++) m[c][r] = (float)(c * 4 + r + 1);
     set_matrix(0x08, 4, m);
@@ -283,7 +242,6 @@ static void test_matrix_ops(void) {
     for (int c = 0; c < 4; c++)
         for (int r = 0; r < 4; r++) CHECK_F(out[c][r], m[c][r], "vmmov element");
 
-    /* Scaling is orientation-independent, so it can be checked outright. */
     int k[4];
     psp_vfpu_regs(0x40, 1, k);
     psp_cpu.v[k[0]] = 2.5f;
@@ -293,13 +251,6 @@ static void test_matrix_ops(void) {
         for (int r = 0; r < 4; r++) CHECK_F(out[c][r], m[c][r] * 2.5f, "vmscl element");
 }
 
-/* vmmul as the hardware does it: two matrices loaded by rows (lv.q
- * R000..R003, R100..R103), `vmmul.q M200, M000, M100`, the rows of R200..R203
- * stored -- they hold the ordinary product A x B. The assembler encodes that
- * instruction as 0xF004A088 (vd 0x08, vs 0x20 = E000, vt 0x04): vs's
- * transpose bit is flipped, and psp_vmmul takes the encoded operand. (The
- * behaviour was checked against a recording made on a PSP; the data here is
- * our own.) */
 static void test_matrix_hardware(void) {
     float a[4][4], b[4][4];
     for (int r = 0; r < 4; r++)
@@ -315,16 +266,16 @@ static void test_matrix_hardware(void) {
             psp_write_f32(AT + 0x40 + (uint32_t)(r * 16 + i * 4), b[r][i]);
         }
     for (int r = 0; r < 4; r++) {
-        psp_lv_q(0x20 | (uint32_t)r, AT + 0x00 + (uint32_t)r * 16);     /* R000 + r */
-        psp_lv_q(0x24 | (uint32_t)r, AT + 0x40 + (uint32_t)r * 16);     /* R100 + r */
+        psp_lv_q(0x20 | (uint32_t)r, AT + 0x00 + (uint32_t)r * 16);
+        psp_lv_q(0x24 | (uint32_t)r, AT + 0x40 + (uint32_t)r * 16);
     }
-    psp_vmmul(0x08, 0x20, 0x04, 4);         /* vmmul.q M200, M000, M100, as encoded: vs E000 */
+    psp_vmmul(0x08, 0x20, 0x04, 4);
     for (int r = 0; r < 4; r++) {
-        psp_sv_q(0x28 | (uint32_t)r, AT + 0x80 + (uint32_t)r * 16);     /* R200 + r */
+        psp_sv_q(0x28 | (uint32_t)r, AT + 0x80 + (uint32_t)r * 16);
         for (int i = 0; i < 4; i++) {
             float want = 0.0f;
             for (int k = 0; k < 4; k++) want += a[r][k] * b[k][i];
-            const float got = psp_read_f32(AT + 0x80 + (uint32_t)(r * 16 + i * 4));   /* whole numbers: exact */
+            const float got = psp_read_f32(AT + 0x80 + (uint32_t)(r * 16 + i * 4));
             CHECK(got == want, "vmmul.q gives A x B [%d][%d]: got %f, want %f", r, i, (double)got, (double)want);
         }
     }
@@ -334,12 +285,6 @@ static void test_matrix_transform(void) {
     psp_vfpu_reset();
     float m[4][4], v[4];
 
-    /* The hardware transforms by the TRANSPOSE of the matrix as addressed
-     * (the vmmul convention, test_matrix_hardware), so code that wants M * v
-     * names the transposed view:
-     * transforming a basis vector through E200 yields M200's column, and
-     * through M200 itself yields its row. An identity test passes either
-     * way; these do not. */
     for (int c = 0; c < 4; c++)
         for (int r = 0; r < 4; r++) m[c][r] = (float)(c * 4 + r + 1);
     set_matrix(0x08, 4, m);
@@ -349,18 +294,16 @@ static void test_matrix_transform(void) {
         psp_vfpu_regs(0x40, 4, t);
         for (int i = 0; i < 4; i++) psp_cpu.v[t[i]] = (i == basis) ? 1.0f : 0.0f;
 
-        psp_vtfm(0x44, 0x28, 0x40, 4);                     /* E200 */
+        psp_vtfm(0x44, 0x28, 0x40, 4);
         psp_vfpu_regs(0x44, 4, d);
         for (int r = 0; r < 4; r++)
             CHECK_F(psp_cpu.v[d[r]], m[basis][r], "vtfm through the transposed view: the column");
-        psp_vtfm(0x44, 0x08, 0x40, 4);                     /* M200 */
+        psp_vtfm(0x44, 0x08, 0x40, 4);
         psp_vfpu_regs(0x44, 4, d);
         for (int r = 0; r < 4; r++)
             CHECK_F(psp_cpu.v[d[r]], m[r][basis], "vtfm through the matrix as addressed: the row");
     }
 
-    /* vmmul is S^T * T (test_matrix_hardware). With the identity as S the
-     * result is T; with the identity as T it is S transposed. */
     psp_vmidt(0x00, 4);
     psp_vmmul(0x0C, 0x08, 0x00, 4);
     float out[4][4];
@@ -373,109 +316,82 @@ static void test_matrix_transform(void) {
     for (int c = 0; c < 4; c++)
         for (int r = 0; r < 4; r++) CHECK_F(out[c][r], m[c][r], "vmmul(I, M) == M");
 
-    /* vmmul and vtfm must agree: vmmul(A, B) = A^T B, and transforming by
-     * that (vtfm applies the transpose) is B^T (A x) -- A x through A's
-     * transposed view, then B as addressed. */
     float a[4][4], b[4][4];
     for (int c = 0; c < 4; c++)
         for (int r = 0; r < 4; r++) {
             a[c][r] = (float)((c + 1) * (r + 2) % 7) - 3.0f;
             b[c][r] = (float)((c + 3) * (r + 1) % 5) - 2.0f;
         }
-    /* Every operand needs its OWN matrix. A register's matrix is (vreg>>2)&7,
-     * so 0x08 and 0x48 are both matrix 2 -- an earlier version of this test
-     * used both and quietly overwrote A while computing B*x, then blamed the
-     * implementation. Matrices here: A=2, B=4, AB=5, x=6, results in 7/0/1. */
-    set_matrix(0x08, 4, a);   /* matrix 2 */
-    set_matrix(0x10, 4, b);   /* matrix 4 */
+
+    set_matrix(0x08, 4, a);
+    set_matrix(0x10, 4, b);
 
     int t[4];
-    psp_vfpu_regs(0x18, 4, t);            /* matrix 6 */
+    psp_vfpu_regs(0x18, 4, t);
     const float in[4] = { 1.0f, -2.0f, 0.5f, 3.0f };
     for (int i = 0; i < 4; i++) psp_cpu.v[t[i]] = in[i];
 
-    /* vtfm by vmmul(A, B) */
-    psp_vmmul(0x14, 0x08, 0x10, 4);       /* matrix 5 */
-    psp_vtfm(0x1C, 0x14, 0x18, 4);        /* matrix 7 */
+    psp_vmmul(0x14, 0x08, 0x10, 4);
+    psp_vtfm(0x1C, 0x14, 0x18, 4);
     float combined[4];
     int d[4];
     psp_vfpu_regs(0x1C, 4, d);
     for (int i = 0; i < 4; i++) combined[i] = psp_cpu.v[d[i]];
 
-    /* B^T (A x) */
-    psp_vtfm(0x00, 0x28, 0x18, 4);        /* matrix 0 = A x (E200) */
-    psp_vtfm(0x04, 0x10, 0x00, 4);        /* matrix 1 = B^T (A x) */
+    psp_vtfm(0x00, 0x28, 0x18, 4);
+    psp_vtfm(0x04, 0x10, 0x00, 4);
     psp_vfpu_regs(0x04, 4, d);
     for (int i = 0; i < 4; i++)
         CHECK_F(psp_cpu.v[d[i]], combined[i],
                 "vmmul and vtfm agree: vtfm(vmmul(A, B), x) == B^T (A x)");
 
-    /* PSP2i's matrix multiply, 0x08D7AED4 (out, a, b): lv.q a's columns into
-     * M100 and b's into M200, `vmmul.q E000, M200, E100`, sv.q M000's
-     * columns. It must store a * b -- the earlier S * T stored a * b^T, and
-     * every projection the game composed came out transposed. */
     float ga[4][4], gb[4][4], want[4][4];
     for (int c = 0; c < 4; c++)
         for (int r = 0; r < 4; r++) {
             ga[c][r] = (float)(c * 4 + r + 1);
             gb[c][r] = (float)((c * 3 + r * 5) % 7) - 2.0f;
         }
-    for (int c = 0; c < 4; c++)                /* want = a * b, column-major */
+    for (int c = 0; c < 4; c++)
         for (int r = 0; r < 4; r++) {
             float sum = 0.0f;
             for (int k = 0; k < 4; k++) sum += ga[k][r] * gb[c][k];
             want[c][r] = sum;
         }
-    set_matrix(0x04, 4, ga);                   /* M100 */
-    set_matrix(0x08, 4, gb);                   /* M200 */
-    psp_vmmul(32, 8, 36, 4);                   /* E000, M200, E100 */
+    set_matrix(0x04, 4, ga);
+    set_matrix(0x08, 4, gb);
+    psp_vmmul(32, 8, 36, 4);
     get_matrix(0x00, 4, out);
     for (int c = 0; c < 4; c++)
         for (int r = 0; r < 4; r++) CHECK_F(out[c][r], want[c][r], "the game's multiply stores a * b");
 
-    /* vhtfm4: three source lanes plus an implicit 1, and all four result
-     * lanes written (PSP2i's clip test reads the w lane). Through E100 the
-     * result is M * (x, y, z, 1). */
     psp_vfpu_regs(0x18, 4, t);
     for (int i = 0; i < 4; i++) psp_cpu.v[t[i]] = 0.0f;
     psp_cpu.v[t[0]] = 1.0f; psp_cpu.v[t[1]] = 2.0f; psp_cpu.v[t[2]] = 3.0f;
     psp_vfpu_regs(0x1C, 4, d);
     psp_cpu.v[d[3]] = -999.0f;
-    psp_vhtfm(0x1C, 36, 0x18, 4);              /* E100 = transposed view of ga */
+    psp_vhtfm(0x1C, 36, 0x18, 4);
     for (int r = 0; r < 4; r++) {
         const float e = ga[0][r] * 1.0f + ga[1][r] * 2.0f + ga[2][r] * 3.0f + ga[3][r];
         CHECK_F(psp_cpu.v[d[r]], e, "vhtfm4 through E100: M * (x, y, z, 1), all four lanes");
     }
 }
 
-/* vidt: the 1.0 goes in the lane given by the register's column bits (vd & 3
- * for a quad, vd & 1 for a pair), so vidt.q on C000, C010, C020, C030 builds
- * the identity matrix column by column. This is exactly how PSP2i builds its
- * translation matrices (0x08D7AD18); taking the lane from bits 6..7 instead
- * put every column's 1.0 in row 0, and every projection the game composed
- * from those matrices came out with its diagonal in row 0. */
 static void test_vidt(void) {
     psp_vfpu_reset();
-    for (uint32_t c = 0; c < 4; c++) psp_vidt(c, 4);       /* C000, C010, C020, C030 */
+    for (uint32_t c = 0; c < 4; c++) psp_vidt(c, 4);
     float m[4][4];
     get_matrix(0x00, 4, m);
     for (int c = 0; c < 4; c++)
         for (int r = 0; r < 4; r++)
             CHECK_F(m[c][r], (c == r) ? 1.0f : 0.0f, "vidt.q column by column builds the identity");
 
-    /* Pair: the lane is vd & 1. */
     int d[4];
-    psp_vidt(0x09, 2);                                      /* column 1 of matrix 2, rows 0-1 */
+    psp_vidt(0x09, 2);
     psp_vfpu_regs(0x09, 2, d);
     CHECK_F(psp_cpu.v[d[0]], 0.0f, "vidt.p on an odd column: lane 0 is 0");
     CHECK_F(psp_cpu.v[d[1]], 1.0f, "vidt.p on an odd column: lane 1 is 1");
 }
 
-/* The no-prefix fast paths (direct register access) must give bit-identical
- * results to the general prefix-aware path. Identity prefixes (swizzle
- * x,y,z,w; no abs/neg/constant; no saturation or masking) force the general
- * path without changing the result. Covers every op with a fast path, every
- * size, and destinations that alias a source. */
 typedef void (*binop_fn)(uint32_t, uint32_t, uint32_t, int);
 
 static void fill_regs(unsigned seed) {
@@ -518,9 +434,6 @@ static void test_fast_paths(void) {
     CHECK(!psp_vfpu_prefix_pending(), "prefixes consumed");
 }
 
-/* vf2i / vi2f scale by 2^scale with an exact multiply instead of ldexp:
- * every rounding mode and scale must match an ldexp reference, including
- * NaN, infinities, denormals and out-of-range values. */
 static int32_t ref_f2i(int mode, float s, int scale) {
     double x = ldexp((double)s, scale);
     if (x != x) return 0x7FFFFFFF;
@@ -569,8 +482,6 @@ static void test_scaled_conversions(void) {
     CHECK(bad == 0, "%d scaled conversions differ from the ldexp reference", bad);
 }
 
-/* Source prefixes are decoded once when set: random prefixes on vadd must
- * match a reference that decodes the prefix bits itself. */
 static float ref_src(uint32_t p, const float quad[4], int i) {
     static const float K[8] = { 0.0f, 1.0f, 2.0f, 0.5f, 3.0f, 1.0f / 3.0f, 0.25f, 1.0f / 6.0f };
     const int swz = (int)(p >> (2 * i)) & 3, ab = (int)(p >> (8 + i)) & 1;
@@ -591,7 +502,6 @@ static void test_prefix_decode(void) {
         int r[4];
         psp_vfpu_regs(0x00, 4, r); for (int i = 0; i < 4; i++) qs[i] = psp_cpu.v[r[i]];
         psp_vfpu_regs(0x04, 4, r); for (int i = 0; i < 4; i++) qt[i] = psp_cpu.v[r[i]];
-        /* sizes below 4 index the same quad: the operands start at lane 0 */
         psp_vfpu_set_prefix(0, ps);
         psp_vfpu_set_prefix(1, pt);
         psp_vadd(0x08, 0x00, 0x04, size);

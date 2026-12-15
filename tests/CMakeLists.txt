@@ -1,6 +1,3 @@
-# Tests are self-contained: no game data, no ROMs, no disc images. Every input
-# is either a hand-written instruction encoding or a synthetic buffer built in
-# the test itself.
 
 add_executable(test_decode test_decode.c)
 target_link_libraries(test_decode PRIVATE allegrex_core)
@@ -14,18 +11,14 @@ add_executable(test_container test_container.c)
 target_link_libraries(test_container PRIVATE allegrex_core)
 add_test(NAME container COMMAND test_container)
 
-# Published standard vectors only (FIPS-197, SP 800-38A, RFC 4493) — no PSP
-# key material, no game data.
 add_executable(test_crypto test_crypto.c)
 target_link_libraries(test_crypto PRIVATE allegrex_core)
 add_test(NAME crypto COMMAND test_crypto)
 
-# Ad hoc over a fake link (no network).
 add_executable(test_adhoc test_adhoc.c)
 target_link_libraries(test_adhoc PRIVATE psprecomp)
 add_test(NAME adhoc COMMAND test_adhoc)
 
-# Savedata encryption with made-up keys (no PSP key material).
 add_executable(test_savecrypt test_savecrypt.c)
 target_link_libraries(test_savecrypt PRIVATE psprecomp)
 add_test(NAME savecrypt COMMAND test_savecrypt)
@@ -50,8 +43,6 @@ add_executable(test_raster test_raster.c)
 target_link_libraries(test_raster PRIVATE psprecomp)
 add_test(NAME raster COMMAND test_raster)
 
-# PGF font parsing. Synthetic data only; set PSPRECOMP_FONT_DIR to a directory
-# holding the PSP's own font files to run the extra real-font checks.
 add_executable(test_font test_font.c)
 target_link_libraries(test_font PRIVATE psprecomp)
 add_test(NAME font COMMAND test_font)

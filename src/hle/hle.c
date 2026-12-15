@@ -1,4 +1,3 @@
-/* psprecomp — HLE dispatch. See include/psprecomp/hle.h. */
 
 #include "psprecomp/hle.h"
 #include "psprecomp/dispatch.h"
@@ -7,15 +6,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define HLE_MAX 512
+#define HLE_MAX 2048
 
 static psp_hle_entry g_entry[HLE_MAX];
 static psp_hle_fn    g_fn[HLE_MAX];
 static int           g_count;
+uint32_t psp_hle_nid;
 
 void psp_hle_register(uint32_t nid, const char *lib, const char *name, psp_hle_fn fn) {
-    /* Re-registering replaces, so a game repo can override one function
-     * without forking the table. */
+
     for (int i = 0; i < g_count; i++) {
         if (g_entry[i].nid == nid) { g_fn[i] = fn; g_entry[i].name = name; return; }
     }
@@ -27,24 +26,10 @@ void psp_hle_register(uint32_t nid, const char *lib, const char *name, psp_hle_f
     g_count++;
 }
 
-/* Register a NID whose name is genuinely unknown.
- *
- * Every named entry is verified against SHA-1 of its own name, which is what
- * makes the table self-checking -- and which correctly refuses a made-up name.
- * But a firmware entry point can be *observed* without being *identified*: the
- * game calls it, the NID is exact, and no plausible name hashes to it.
- *
- * The wrong response is to invent a name so the entry can be registered. That
- * produces a table which runs, looks right, and lies about what it implements.
- * The right response is to make "unidentified" representable: registered and
- * callable, marked as unnamed, and skipped by the NID check by construction
- * rather than by exception. */
 void psp_hle_register_unnamed(uint32_t nid, const char *lib, psp_hle_fn fn) {
     psp_hle_register(nid, lib, NULL, fn);
 }
 
-/* Swap the handler of a registered NID; the one it had comes back (NULL, and
- * nothing changes, when the NID is not registered). */
 psp_hle_fn psp_hle_replace(uint32_t nid, psp_hle_fn fn) {
     for (int i = 0; i < g_count; i++)
         if (g_entry[i].nid == nid) { psp_hle_fn old = g_fn[i]; g_fn[i] = fn; return old; }
@@ -68,14 +53,6 @@ const psp_hle_entry *psp_hle_entries(int *count) {
     return g_entry;
 }
 
-/* A short history of firmware calls that returned zero.
- *
- * Zero is the value a game most often treats as an address, so a stubbed or
- * failing call returning it tends to surface far away as a wild pointer --
- * typically a table walk starting near address 0. When that happens the useful
- * question is "which call handed the game a null?", and by then the call is
- * long gone. Keeping the last few makes the answer immediate instead of
- * requiring a second run with different instrumentation. */
 #define ZERO_HISTORY 16
 static struct { uint32_t nid; const char *name; } g_zero[ZERO_HISTORY];
 static int g_zero_n;
@@ -92,15 +69,7 @@ void psp_hle_dump_recent(FILE *out) {
         return;
     }
     int n = g_zero_n < ZERO_HISTORY ? g_zero_n : ZERO_HISTORY;
-    /* Read this list with care: SCE_KERNEL_ERROR_OK is also zero, so a
-     * successful call that returns nothing appears here exactly like a
-     * handle-returning call that failed. The entries worth suspecting are the
-     * ones whose name implies an address or an id -- GetBlockHeadAddr,
-     * GetModuleId, the Create/Alloc family. The rest are noise.
-     *
-     * That ambiguity is a limitation of this instrument, not of the runtime:
-     * distinguishing the two needs per-function knowledge of what the return
-     * value means, which the table does not currently carry. */
+
     fprintf(out, "  last %d firmware calls that returned zero, newest first\n"
                  "  (note: success is also zero -- see the comment in hle.c):\n", n);
     for (int i = 1; i <= n; i++) {
@@ -110,9 +79,6 @@ void psp_hle_dump_recent(FILE *out) {
     }
 }
 
-/* Unimplemented NIDs, counted. A game polling an unimplemented call every
- * frame would otherwise bury every other message; the first few calls of
- * each are reported as they happen and the totals at exit. */
 #define UNIMPL_MAX 256
 static struct { uint32_t nid; uint64_t count; } g_unimpl[UNIMPL_MAX];
 static int g_unimpl_n;
@@ -138,8 +104,6 @@ void psp_hle_dump_unimplemented(FILE *out) {
         fprintf(out, "    0x%08X  x%llu\n", g_unimpl[i].nid, (unsigned long long)g_unimpl[i].count);
 }
 
-/* Calls per registered function: what a game's main loop is actually doing
- * is the first question when it runs but does not progress. */
 static uint64_t g_calls[HLE_MAX];
 
 void psp_hle_dump_calls(FILE *out, int top) {
@@ -156,8 +120,6 @@ void psp_hle_dump_calls(FILE *out, int top) {
                 (unsigned long long)g_calls[idx[i]]);
 }
 
-/* A short trace of every firmware call (name, arguments, answer) to stderr,
- * for ms after psp_hle_trace_for: what a game asked just before it gave up. */
 static uint64_t g_trace_until;
 static const char *g_trace_prefix;
 void psp_hle_trace_for(uint32_t ms) {
@@ -191,25 +153,17 @@ void psp_hle_call(uint32_t nid) {
     for (int i = 0; i < g_count; i++) {
         if (g_entry[i].nid == nid) {
             g_calls[i]++;
+            psp_hle_nid = nid;
             g_fn[i]();
             if (tr) trace(nid, g_entry[i].lib, g_entry[i].name, a);
             if (psp_cpu.r[PSP_REG_V0] == 0) note_zero(nid, g_entry[i].name);
-            /* Firmware calls are where a higher-priority thread made ready by
-             * this call (or by an event that fell due) takes over. */
+
             psp_sched_after_hle();
             return;
         }
     }
     note_zero(nid, NULL);
 
-    /* Unimplemented. Naming the function is the whole point — bringing a game
-     * up is largely the process of watching this message stop appearing, and
-     * "0x237DBD4F" is far less use than "sceKernelAllocPartitionMemory".
-     *
-     * Returning 0 rather than aborting is deliberate: many firmware calls are
-     * advisory (version reporting, profiling hooks) and a game will run past
-     * them happily. One that genuinely needed the result will fail visibly
-     * soon after, with this line already in the log. */
     note_unimplemented(nid);
     psp_ret(0);
     if (tr) trace(nid, NULL, "(unimplemented)", a);
@@ -259,5 +213,5 @@ void psp_hle_init(void) {
     psp_modules_init();
     psp_modules_register();
     psp_offline_register();
-    psp_adhoc_register();              /* after offline.c: its answers win */
+    psp_adhoc_register();
 }

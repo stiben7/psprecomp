@@ -13,8 +13,8 @@
 generator, and runtime libraries needed to **statically recompile PSP games
 into native executables**.
 
-Instead of interpreting or JIT-ing Allegrex MIPS at runtime (what PPSSPP does
-brilliantly), we take the opposite approach: **translate everything ahead of
+Instead of interpreting or JIT-ing Allegrex MIPS at runtime, we take the
+opposite approach: **translate everything ahead of
 time** into C that compiles with any modern compiler on any platform.
 
 This is the same philosophy behind:
@@ -27,12 +27,6 @@ This is the same philosophy behind:
 [sal063/PSP-recompilation-project](https://github.com/sal063/PSP-recompilation-project)
 got there first — same idea, offline MIPS-to-C plus a native runtime, with an
 SDL3/Vulkan backend. Worth reading if you are interested in this problem.
-
-The two differ mainly in licensing posture: that project ports GPL code from
-PPSSPP for parts of its HLE, while psprecomp keeps a hard MIT boundary and uses
-emulators only as an oracle to diff against (see
-[docs/ORACLE.md](docs/ORACLE.md)). If you want a permissively-licensed base to
-build on, that is the distinction that matters.
 
 ## Why PSP?
 
@@ -99,8 +93,7 @@ psprecomp/
 │   ├── hle.h                 # NID registration, argument/return convention
 │   ├── vfpu.h  ctors.h       # Vector unit, static constructors
 │
-├── tests/                    # 10 self-contained suites, no game data
-└── docs/                     # See Documentation below
+└── tests/                    # 10 self-contained suites, no game data
 ```
 
 ## How It Works
@@ -163,7 +156,7 @@ It does not yet render. Being specific about which parts are real:
 | **HLE firmware** | 🔨 Partial | 112 registrations across sysmem, threadman, GE, display, sascore, io, ctrl. Every NID verified against SHA-1 of its own name |
 | **GE rasterizer** | 🔨 Partial | Triangles, strips, sprites in through-mode; six tests assert *where* pixels land. Transformed geometry counted, not drawn |
 | **Threading** | ❌ Not started | Run-to-completion only; no scheduler |
-| **A game on screen** | ❌ Not yet | The flagship reaches its allocator and stalls in start-up. See [BRINGUP.md](docs/BRINGUP.md) |
+| **A game on screen** | ❌ Not yet | The flagship reaches its allocator and stalls in start-up. |
 
 ### Bring-up instruments
 
@@ -190,23 +183,6 @@ program, and both producing plausible values rather than visible failures:
   `$t0`–`$t3`. The wrong read turned a valid 4096-byte alignment into garbage,
   so a correct 15.9 MB allocation was rejected — and every downstream symptom
   followed from that.
-
-## Documentation
-
-| Document | What It Covers |
-|----------|---------------|
-| **[Architecture](docs/ARCHITECTURE.md)** | Allegrex overview, pipeline stages, memory model |
-| **[Containers](docs/CONTAINERS.md)** | ISO9660 → PBP → `~PSP` → PRX, and how to identify each |
-| **[Recompiler](docs/RECOMPILER.md)** | Discovery, emission, delay slots, jump tables |
-| **[VFPU](docs/VFPU.md)** | Register aliasing, prefix instructions, matrix layout |
-| **[Oracle](docs/ORACLE.md)** | How emulators are used as references without being linked |
-| **[Bring-up log](docs/BRINGUP.md)** | The full investigation record — every finding, **and every retraction** |
-
-`BRINGUP.md` is worth singling out. It records the wrong turns as prominently
-as the results, because in this domain the wrong turns are the transferable
-part: seven conclusions in one session were withdrawn after measurement
-contradicted them, and every one came from an instrument adopted before it was
-verified.
 
 ## Getting Started
 
@@ -252,19 +228,13 @@ toolkit is the thing you fork to recompile *your* PSP game.
 
 ## Relationship to Other Projects
 
-There is no MIT-licensed PSP emulator. PPSSPP is GPLv2+, JPCSP is GPL-3.0.
-Neither can be linked into an MIT toolkit, and neither needs to be:
+psprecomp keeps a hard MIT boundary. The projects it builds on:
 
 | Project | License | How it is used |
 |---|---|---|
 | [uofw](https://github.com/uofw/uofw) | **MIT** | A complete reverse engineering of the PSP firmware in readable C. The reference for the HLE layer. |
 | [pspsdk](https://github.com/pspdev/pspsdk) | **BSD** | Headers and the published ABI for `sceGu` / `sceKernel` / `sceAudio`. (`tools/PrxEncrypter` is GPL-3.0 and excluded.) |
-| **PPSSPP** | GPLv2+ | **Oracle only** — run as a separate process and compared against. No code copied, linked, or vendored. |
 | [pspautotests](https://github.com/hrydgard/pspautotests) | — | A hardware-validated behavioural corpus to check the runtime against. |
-
-Same arrangement `ps3recomp` has with RPCS3 and `lynxrecomp` has with Handy: the
-emulator is a thing you *diff against*, never a thing you link. See
-[docs/ORACLE.md](docs/ORACLE.md).
 
 ## Legal
 

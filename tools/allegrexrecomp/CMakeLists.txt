@@ -1,8 +1,3 @@
-# allegrexrecomp — the recompiler CLI.
-#
-# Split into a library plus a thin main() so the tests can link the decoder,
-# the container parsers and the crypto directly without shelling out to the
-# executable.
 
 add_library(allegrex_core STATIC
     decode.c

@@ -1,4 +1,3 @@
-/* psprecomp — PSP memory map. See include/psprecomp/mem.h. */
 
 #include "psprecomp/mem.h"
 #include "psprecomp/dispatch.h"
@@ -10,9 +9,6 @@
 psp_memory psp_mem;
 uint64_t   psp_mem_bad_access;
 
-/* Watch writes to one address. "Which code writes this word" is a question
- * that came up repeatedly and could only be answered by guessing; the write
- * path is the one place that can answer it directly. */
 static uint32_t g_wwatch;
 static int g_whits;
 void psp_mem_watch_write(uint32_t addr) { g_wwatch = addr; g_whits = 0; }
@@ -21,8 +17,6 @@ int psp_mem_watch_hits(void) { return g_whits; }
 static void (*g_watch_hook)(uint32_t addr, uint32_t value);
 void psp_mem_set_watch_hook(void (*fn)(uint32_t addr, uint32_t value)) { g_watch_hook = fn; }
 
-/* Write trace: every guest write while switched on (a host brackets one
- * packet handler with it to see everything that handler stores). */
 static void (*g_wtrace)(uint32_t addr, uint32_t width, uint32_t value);
 void psp_mem_trace_writes(void (*fn)(uint32_t addr, uint32_t width, uint32_t value)) { g_wtrace = fn; }
 
@@ -44,9 +38,6 @@ static void note_write(uint32_t addr, uint32_t width, uint32_t value) {
     }
 }
 
-/* Watch reads of up to four addresses, the same idea for "which code reads
- * this value" (e.g. which HUD code draws a number). Off unless armed: one
- * predictable branch per read. */
 #define MAX_RWATCH 4
 static uint32_t g_rwatch[MAX_RWATCH];
 static int g_rwatch_n;
@@ -66,9 +57,6 @@ static void note_read(uint32_t addr, uint32_t width) {
         }
 }
 
-/* Bad accesses were only ever counted, which says an initialiser went wrong
- * without saying which one. The addresses are what identify it, and there are
- * few enough of them (28 in the current run) to simply print. */
 static void (*g_first_bad_hook)(uint32_t addr);
 void psp_mem_set_first_bad_hook(void (*fn)(uint32_t addr)) { g_first_bad_hook = fn; }
 
@@ -77,8 +65,7 @@ void psp_mem_set_bad_hook(void (*fn)(uint32_t addr, int write, int width)) { g_b
 
 static void bad_access(uint32_t addr, int write, int width) {
     if (g_bad_hook) g_bad_hook(addr, write, width);
-    /* The first one matters most: everything after it may be cascade from a
-     * register that was already wrong. Dump the whole file once. */
+
     if (psp_mem_bad_access == 0 && g_first_bad_hook) g_first_bad_hook(addr);
     if (psp_mem_bad_access == 0) {
         static const char *N[32] = {
@@ -119,7 +106,6 @@ void psp_mem_free(void) {
     psp_mem.ram = psp_mem.vram = psp_mem.scratch = NULL;
 }
 
-/* The loaded module image, for a PRX linked outside the RAM window. */
 static uint8_t *g_module;
 static uint32_t g_module_base, g_module_size;
 
@@ -136,11 +122,8 @@ static void (*g_vram_hook)(uint32_t off, uint32_t size);
 void psp_mem_set_vram_hook(void (*fn)(uint32_t off, uint32_t size)) { g_vram_hook = fn; }
 
 void *psp_mem_ptr(uint32_t addr, uint32_t size) {
-    /* Collapse the three cache-behaviour mirrors onto one backing store. */
     const uint32_t a = addr & PSP_ADDR_MASK;
 
-    /* Checked first: a module linked at 0 would otherwise fall through every
-     * region test and read as unmapped. */
     if (g_module_size && a >= g_module_base && a < g_module_base + g_module_size) {
         uint32_t off = a - g_module_base;
         if (off + size > g_module_size) return NULL;
@@ -149,7 +132,7 @@ void *psp_mem_ptr(uint32_t addr, uint32_t size) {
 
     if (a >= PSP_RAM_BASE && a < PSP_RAM_BASE + PSP_RAM_SIZE) {
         uint32_t off = a - PSP_RAM_BASE;
-        if (off + size > PSP_RAM_SIZE) return NULL;   /* straddles the end */
+        if (off + size > PSP_RAM_SIZE) return NULL;
         return psp_mem.ram + off;
     }
     if (a >= PSP_VRAM_BASE && a < PSP_VRAM_BASE + PSP_VRAM_SIZE) {
@@ -166,12 +149,6 @@ void *psp_mem_ptr(uint32_t addr, uint32_t size) {
     return NULL;
 }
 
-/* Reads of unmapped memory return 0 and are counted. Silently returning 0 is
- * what hardware roughly does, but a recompiled game should never be doing it
- * in a steady state — the counter is how you notice. */
-/* Main RAM is where nearly every load and store of the recompiled code goes:
- * answer it before the general region walk (same mirror mask, same bounds;
- * a module mapped separately is checked first there, so only when none is). */
 #define RAM_FAST_READ(TYPE)                                                     \
     {                                                                           \
         const uint32_t off_ = (addr & PSP_ADDR_MASK) - PSP_RAM_BASE;            \

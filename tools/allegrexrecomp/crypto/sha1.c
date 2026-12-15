@@ -1,4 +1,3 @@
-/* SHA-1 (FIPS 180-4). See sha1.h for why this exists. */
 
 #include "sha1.h"
 
@@ -9,7 +8,6 @@ static uint32_t rotl(uint32_t v, int n) { return (v << n) | (v >> (32 - n)); }
 static void sha1_block(uint32_t h[5], const uint8_t block[64]) {
     uint32_t w[80];
 
-    /* The message schedule is big-endian, unlike everything else on the PSP. */
     for (int i = 0; i < 16; i++) {
         w[i] = ((uint32_t)block[i * 4] << 24) | ((uint32_t)block[i * 4 + 1] << 16) |
                ((uint32_t)block[i * 4 + 2] << 8) | (uint32_t)block[i * 4 + 3];
@@ -40,9 +38,6 @@ void sha1(const void *data, size_t len, uint8_t out[SHA1_DIGEST_SIZE]) {
     size_t full = len / 64;
     for (size_t i = 0; i < full; i++) sha1_block(h, p + i * 64);
 
-    /* Final block(s): the remainder, a 0x80 terminator, zero padding, and the
-     * bit length as a big-endian 64-bit value. If the remainder leaves no room
-     * for the length, that takes a second block. */
     uint8_t tail[128];
     size_t rem = len - full * 64;
     memcpy(tail, p + full * 64, rem);

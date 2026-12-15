@@ -1,23 +1,4 @@
-/* psprecomp — the network, PSN and NP matching: not available; ad hoc calls
- * PSP2i never makes (PDP, scan, create / join) likewise. Ad hoc play itself is
- * adhoc.c.
- *
- * This toolkit carries no network, PSN, matching or ad hoc implementation. A
- * game still imports those libraries, and an unanswered import returns 0
- * (which a game takes for success and then waits on), so each one is
- * answered here the way a PSP without those services answers: starting and
- * stopping a library succeeds, every request fails with
- * SCE_KERNEL_ERROR_ERROR (pspsdk pspkerror.h).
- *
- * The WLAN switch reads on (sceWlanGetSwitchState: "0 if off, 1 if on",
- * pspsdk pspwlan.h): PSP2i checks it before "open website", which needs no
- * network here (the host shows the page; misc.c LoadExec). Anything that
- * goes on to connect opens the network dialog (sceUtilityNetconf*), which
- * adhoc.c answers: the ad hoc action connects through the ad hoc link, any
- * other ends with an error, so the game is never left waiting.
- *
- * The NIDs are the ones games import (PSP2i's import table); a name is given
- * only where pspsdk's library stubs carry it, else NULL. */
+
 
 #include "psprecomp/hle.h"
 
@@ -28,9 +9,7 @@
 static void ok(void)   { psp_ret(0); }
 static void fail(void) { psp_ret(SCE_KERNEL_ERROR_ERROR); }
 
-/* name: the firmware name where pspsdk has it, else NULL. */
 static const struct { uint32_t nid; const char *lib, *name; int succeeds; } STUBS[] = {
-    /* NP, NP auth, NP service, NP commerce 2, the PSN dialog */
     { 0x857B47D3, "sceNp", NULL, 1 }, { 0x37E1E274, "sceNp", NULL, 1 },
     { 0x633B5F71, "sceNp", NULL, 0 }, { 0xBB069A87, "sceNp", NULL, 0 }, { 0x1D60AE4B, "sceNp", NULL, 0 },
     { 0x0F8F5821, "sceNpService", NULL, 1 }, { 0x00ACFAC3, "sceNpService", NULL, 1 },
@@ -42,7 +21,6 @@ static const struct { uint32_t nid; const char *lib, *name; int succeeds; } STUB
     { 0x094198B8, "sceUtility", NULL, 0 },
     { 0x0940A1B9, "sceUtility", NULL, 0 },
     { 0xC130D441, "sceUtility", NULL, 0 },
-    /* NP matching 2 */
     { 0x2E61F6E1, "sceNpMatching2", NULL, 1 }, { 0x8BF37D8C, "sceNpMatching2", NULL, 1 },
     { 0x5030CC53, "sceNpMatching2", NULL, 0 }, { 0x3DE70241, "sceNpMatching2", NULL, 0 },
     { 0x190FF903, "sceNpMatching2", NULL, 0 }, { 0x2B3892FC, "sceNpMatching2", NULL, 0 },
@@ -54,30 +32,22 @@ static const struct { uint32_t nid; const char *lib, *name; int succeeds; } STUB
     { 0x12C5A111, "sceNpMatching2", NULL, 0 }, { 0xD7D4AEB2, "sceNpMatching2", NULL, 0 },
     { 0xE6C93DBD, "sceNpMatching2", NULL, 0 }, { 0xF940D9AD, "sceNpMatching2", NULL, 0 },
     { 0x97529ECC, "sceNpMatching2", NULL, 0 }, { 0xC8FC5D41, "sceNpMatching2", NULL, 0 },
-    /* ad hoc */
     { 0x6F92741B, "sceNetAdhoc", "sceNetAdhocPdpCreate", 0 }, { 0xABED3790, "sceNetAdhoc", "sceNetAdhocPdpSend", 0 },
     { 0xDFE53E03, "sceNetAdhoc", "sceNetAdhocPdpRecv", 0 }, { 0x7F27BB5E, "sceNetAdhoc", "sceNetAdhocPdpDelete", 0 },
     { 0xC7C1FC57, "sceNetAdhoc", "sceNetAdhocGetPdpStat", 0 }, 
-    
-    
-    
+
     { 0x0AD043ED, "sceNetAdhocctl", "sceNetAdhocctlConnect", 0 },
     { 0xEC0635C1, "sceNetAdhocctl", "sceNetAdhocctlCreate", 0 }, { 0x5E7F79C9, "sceNetAdhocctl", "sceNetAdhocctlJoin", 0 },
     { 0x08FFF7A0, "sceNetAdhocctl", "sceNetAdhocctlScan", 0 }, { 0x75ECD386, "sceNetAdhocctl", "sceNetAdhocctlGetState", 0 },
     { 0xDED9D28E, "sceNetAdhocctl", "sceNetAdhocctlGetParameter", 0 }, { 0x362CBE8F, "sceNetAdhocctl", "sceNetAdhocctlGetAdhocId", 0 },
     { 0x81AEE1BE, "sceNetAdhocctl", "sceNetAdhocctlGetScanInfo", 0 }, 
     { 0x8916C003, "sceNetAdhocctl", "sceNetAdhocctlGetNameByAddr", 0 },
-    
-    
+
     { 0xA423A21B, "sceNetAdhocDiscover", NULL, 0 },
-    
-    
-    
+
     { 0xEA3C6108, "sceNetAdhocMatching", "sceNetAdhocMatchingCancelTarget", 0 },
     { 0xB5D96C2A, "sceNetAdhocMatching", "sceNetAdhocMatchingGetHelloOpt", 0 },
     
-    /* the WLAN driver and the power check games make before using it */
-    /* sceNet core, Inet (addresses and sockets), Apctl, Resolver, UPnP */
     { 0x39AF39A6, "sceNet", "sceNetInit", 1 }, { 0x281928A9, "sceNet", "sceNetTerm", 1 },
     { 0x50647530, "sceNet", "sceNetFreeThreadinfo", 1 },
     { 0x89360950, "sceNet", "sceNetEtherNtostr", 0 }, { 0xD27961C9, "sceNet", "sceNetEtherStrton", 0 },
@@ -93,7 +63,6 @@ static const struct { uint32_t nid; const char *lib, *name; int succeeds; } STUB
     { 0x80A21ABD, "sceNetInet", "sceNetInetSocketAbort", 0 }, { 0xFBABE411, "sceNetInet", "sceNetInetGetErrno", 0 },
     { 0x8CA3A97E, "sceNetInet", NULL, 0 },
     { 0xE2F91F9B, "sceNetApctl", "sceNetApctlInit", 1 }, { 0xB3EDD0EC, "sceNetApctl", "sceNetApctlTerm", 1 },
-    /* sceNetApctlAddHandler / DelHandler / Disconnect: adhoc.c (the handler is told "disconnected") */
     { 0x2BEFDF23, "sceNetApctl", "sceNetApctlGetInfo", 0 },
     { 0xF3370E61, "sceNetResolver", "sceNetResolverInit", 1 }, { 0x6138194A, "sceNetResolver", "sceNetResolverTerm", 1 },
     { 0x244172AF, "sceNetResolver", "sceNetResolverCreate", 0 }, { 0x94523E09, "sceNetResolver", "sceNetResolverDelete", 0 },
@@ -101,7 +70,6 @@ static const struct { uint32_t nid; const char *lib, *name; int succeeds; } STUB
     { 0xE24220B5, "sceNetUpnp", NULL, 1 }, { 0x3432B2E5, "sceNetUpnp", NULL, 1 },
     { 0x3E32ED9E, "sceNetUpnp", NULL, 1 }, { 0x540491EF, "sceNetUpnp", NULL, 1 },
     { 0x27045362, "sceNetUpnp", NULL, 0 },
-    /* HTTP and SSL */
     { 0xAB1ABE07, "sceHttp", "sceHttpInit", 1 }, { 0xD1C8945E, "sceHttp", "sceHttpEnd", 1 },
     { 0xE4D21302, "sceHttp", "sceHttpsInit", 1 }, { 0xF9D8EB63, "sceHttp", "sceHttpsEnd", 1 },
     { 0xBAC31BF1, "sceHttp", "sceHttpsEnableOption", 1 }, { 0xB3FAF831, "sceHttp", "sceHttpsDisableOption", 1 },
@@ -117,12 +85,8 @@ static const struct { uint32_t nid; const char *lib, *name; int succeeds; } STUB
     { 0x957ECBE2, "sceSsl", "sceSslInit", 1 }, { 0x191CDEFF, "sceSsl", "sceSslEnd", 1 },
 };
 
-/* sceWlanGetSwitchState: on (the website needs it; see the top of this file). */
 static void wlan_switch(void) { psp_ret(1); }
 
-/* scePower 0xA85880D0, the check a game makes before using the WLAN: 1 = it
- * may (PSP2i's 0x08B8AE2C counts only exactly 1 as allowed; 0, answered
- * before, made its ad hoc menu fail at once). */
 static void wlan_power_ok(void) { psp_ret(1); }
 
 void psp_offline_register(void) {
