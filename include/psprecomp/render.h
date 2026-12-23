@@ -151,6 +151,8 @@ void psp_gpu_dump_next_frame(const char *path);
 FILE *psp_gpu_dump_out(void);
 
 void psp_gpu_decode_texture(uint32_t *out);
+/* The current palette mode's colours for indexes 0..255, RGBA8. */
+void psp_gpu_palette256(uint32_t out[256]);
 uint64_t psp_gpu_texture_hash(void);
 
 #endif

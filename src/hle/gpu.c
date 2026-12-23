@@ -121,6 +121,10 @@ static uint32_t clut_lookup(uint32_t index) {
     return decode16(fmt, v);
 }
 
+/* The 256 colours the current palette mode gives indexes 0..255 (RGBA8, as decoded textures are):
+   for HD index maps painted with the live palette. */
+void psp_gpu_palette256(uint32_t out[256]) { for (uint32_t i = 0; i < 256; i++) out[i] = clut_lookup(i); }
+
 static uint32_t texel_offset(uint32_t x, uint32_t y, uint32_t bufw, int bpp, int swizzled) {
     uint32_t row_bytes = bufw * (uint32_t)bpp / 8;
     uint32_t xb = x * (uint32_t)bpp / 8;
