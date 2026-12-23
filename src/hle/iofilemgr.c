@@ -443,6 +443,8 @@ static int file_log(void) {
     return on;
 }
 void psp_io_set_ms_log(void (*fn)(const char *line)) { g_ms_log = fn; }
+static void (*g_read_hook)(const char *name, uint8_t *data, size_t len);
+void psp_io_set_read_hook(void (*fn)(const char *name, uint8_t *data, size_t len)) { g_read_hook = fn; }
 
 static int tracing(void) {
     if (g_trace < 0) g_trace = getenv("PSPRECOMP_IO_TRACE") != NULL;
@@ -682,6 +684,7 @@ static int64_t do_read(io_file *h, uint32_t dst, uint32_t size) {
     size_t got = h->iso ? iso_copy(h->base + h->pos, tmp, size) : fread(tmp, 1, size, h->f);
     if (h->ms) { h->reads++; h->bytes += got; h->read_us += psp_sched_now_us() - t0; }
     if (h->iso) h->pos += (int64_t)got;
+    if (got && h->ms && g_read_hook) g_read_hook(h->name, tmp, got);
     if (got && psp_mem_write_block(dst, tmp, (uint32_t)got) != 0) {
 
         for (size_t i = 0; i < got; i++) psp_write8(dst + (uint32_t)i, tmp[i]);

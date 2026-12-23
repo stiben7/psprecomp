@@ -187,6 +187,8 @@ void psp_offline_register(void);
 void psp_adhoc_register(void);
 void psp_adhoc_reset(void);
 void psp_io_set_ms_log(void (*fn)(const char *line));
+/* Sees (and may change) what a read from the memory stick returns, before the game gets it. */
+void psp_io_set_read_hook(void (*fn)(const char *name, uint8_t *data, size_t len));
 void psp_io_set_ms_root(const char *dir);
 
 typedef struct {
