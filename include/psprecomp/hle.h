@@ -173,6 +173,8 @@ typedef struct {
     void  (*close)(void *dec);
 } psp_video_codec;
 void psp_mpeg_set_video_codec(const psp_video_codec *codec);
+/* called after each sceMpegAvcCsc with where the picture's pixels went */
+void psp_mpeg_set_csc_hook(void (*fn)(uint32_t dest, uint32_t stride, int bytes_per_pixel, int w, int h));
 
 void psp_font_init(void);
 void psp_font_register(void);
@@ -197,6 +199,13 @@ typedef struct {
 void psp_savedata_set_crypto(const psp_savedata_crypto *c);
 
 const psp_savedata_crypto *psp_savedata_chnnlsv(void);
+
+/* sceUtilityMsgDialog: the system message box games use for notices such as "no save data".
+   The host shows the text and returns the button: 1 = OK/Yes, 2 = No, 3 = Back. Without a
+   handler the text is logged and the default button is taken. Called on the game's thread. */
+enum { PSP_MSGDIALOG_YES = 1, PSP_MSGDIALOG_NO = 2, PSP_MSGDIALOG_BACK = 3 };
+typedef int (*psp_msgdialog_fn)(const char *text_utf8, int yes_no, int default_no);
+void psp_msgdialog_set_handler(psp_msgdialog_fn fn);
 
 void psp_atrac_init(void);
 void psp_atrac_register(void);

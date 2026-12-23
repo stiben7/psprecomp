@@ -43,8 +43,9 @@ void psp_savedata_set_crypto(const psp_savedata_crypto *c) { g_crypto = c; }
 static int      g_status;
 static uint32_t g_param;
 static int      g_polls;
+static int      g_md_status;
 
-void psp_utility_reset(void) { g_status = ST_NONE; g_param = 0; g_polls = 0; }
+void psp_utility_reset(void) { g_status = ST_NONE; g_param = 0; g_polls = 0; g_md_status = ST_NONE; }
 int psp_utility_savedata_busy(void) { return g_status != ST_NONE; }
 void psp_utility_init(void)  { psp_utility_reset(); }
 
@@ -604,9 +605,81 @@ static void hle_SavedataShutdownStart(void) {
     psp_ret(0);
 }
 
+/* sceUtilityMsgDialog. Params (pspsdk pspUtilityMsgDialogParams): base.size 0x00,
+   base.result 0x1C, mode 0x34 (0 = error code, 1 = text), errorValue 0x38,
+   message[512] 0x3C, options 0x23C, buttonPressed 0x240. */
+#define MD_RESULT   0x1C
+#define MD_MODE     0x34
+#define MD_ERROR    0x38
+#define MD_MESSAGE  0x3C
+#define MD_OPTIONS  0x23C
+#define MD_PRESSED  0x240
+#define MD_OPT_YESNO      0x10
+#define MD_OPT_DEFAULT_NO 0x100
+
+static psp_msgdialog_fn g_md_fn;
+
+void psp_msgdialog_set_handler(psp_msgdialog_fn fn) { g_md_fn = fn; }
+
+static void hle_MsgDialogInitStart(void) {
+    const uint32_t p = psp_arg(0);
+    if (g_md_status != ST_NONE || g_status != ST_NONE) { psp_ret(0x80110002u); return; }
+    const uint32_t size = psp_read32(p), mode = psp_read32(p + MD_MODE);
+    const uint32_t opts = size >= MD_OPTIONS + 4 ? psp_read32(p + MD_OPTIONS) : 0;
+    char text[600];
+    if (mode == 0) {
+        /* The firmware shows a sentence for an error code; these are its savedata ones. */
+        const uint32_t err = psp_read32(p + MD_ERROR);
+        const char *what = NULL;
+        switch (err) {
+        case 0x80110307u: case 0x80110327u: case 0x801103C7u: what = "There is no saved data."; break;
+        case 0x80110308u: case 0x80110328u: what = "The saved data is corrupted."; break;
+        case 0x80110301u: case 0x80110321u: case 0x80110381u: what = "No Memory Stick is inserted."; break;
+        case 0x80110385u: case 0x80110383u: what = "There is not enough free space on the Memory Stick."; break;
+        }
+        if (what) snprintf(text, sizeof text, "%s (0x%08X)", what, err);
+        else snprintf(text, sizeof text, "An error occurred (0x%08X).", err);
+    }
+    else psp_str(p + MD_MESSAGE, text, 513);
+    const int yes_no = (opts & MD_OPT_YESNO) != 0, default_no = yes_no && (opts & MD_OPT_DEFAULT_NO);
+    int pressed = g_md_fn ? g_md_fn(text, yes_no, default_no) : (default_no ? PSP_MSGDIALOG_NO : PSP_MSGDIALOG_YES);
+    if (pressed < PSP_MSGDIALOG_YES || pressed > PSP_MSGDIALOG_BACK) pressed = PSP_MSGDIALOG_BACK;
+    fprintf(stderr, "psprecomp: sceUtilityMsgDialog \"%s\"%s -> button %d\n", text, yes_no ? " (yes/no)" : "", pressed);
+    psp_write32(p + MD_RESULT, 0);
+    if (size >= MD_PRESSED + 4) psp_write32(p + MD_PRESSED, (uint32_t)pressed);
+    g_md_status = ST_INIT;
+    psp_ret(0);
+}
+
+static void hle_MsgDialogGetStatus(void) {
+    const int s = g_md_status;
+    if (g_md_status == ST_INIT) g_md_status = ST_RUNNING;
+    else if (g_md_status == ST_RUNNING) g_md_status = ST_FINISHED;
+    else if (g_md_status == ST_SHUTDOWN) g_md_status = ST_NONE;
+    psp_ret((uint32_t)s);
+}
+
+static void hle_MsgDialogUpdate(void) { psp_ret(0); }
+
+static void hle_MsgDialogShutdownStart(void) {
+    if (g_md_status != ST_FINISHED) { psp_ret(0x80110005u); return; }
+    g_md_status = ST_SHUTDOWN;
+    psp_ret(0);
+}
+
+static void hle_MsgDialogAbort(void) {
+    if (g_md_status == ST_INIT || g_md_status == ST_RUNNING) g_md_status = ST_FINISHED;
+    psp_ret(0);
+}
+
 void psp_utility_register(void) {
     psp_hle_register(0x50C4CD57, "sceUtility", "sceUtilitySavedataInitStart",     hle_SavedataInitStart);
     psp_hle_register(0x8874DBE0, "sceUtility", "sceUtilitySavedataGetStatus",     hle_SavedataGetStatus);
     psp_hle_register(0x9790B33C, "sceUtility", "sceUtilitySavedataShutdownStart", hle_SavedataShutdownStart);
     psp_hle_register(0xD4B95FFB, "sceUtility", "sceUtilitySavedataUpdate",        hle_SavedataUpdate);
+    psp_hle_register(0x2AD8E239, "sceUtility", "sceUtilityMsgDialogInitStart",     hle_MsgDialogInitStart);
+    psp_hle_register(0x9A1C91D7, "sceUtility", "sceUtilityMsgDialogGetStatus",     hle_MsgDialogGetStatus);
+    psp_hle_register(0x95FC253B, "sceUtility", "sceUtilityMsgDialogUpdate",        hle_MsgDialogUpdate);
+    psp_hle_register(0x67AF3428, "sceUtility", "sceUtilityMsgDialogShutdownStart", hle_MsgDialogShutdownStart);
+    psp_hle_register(0x4928BD96, "sceUtility", "sceUtilityMsgDialogAbort",         hle_MsgDialogAbort);
 }

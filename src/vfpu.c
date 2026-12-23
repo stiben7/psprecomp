@@ -6,6 +6,9 @@
 
 #include <stdio.h>
 #include <string.h>
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 static uint32_t g_prefix[3];
 static int      g_prefix_set[3];
@@ -581,18 +584,21 @@ static void matrix_cols(uint32_t vd, int size, int cols[4][4]) {
     }
 }
 
-static void matrix_read(uint32_t v, int size, float m[4][4]) {
-    int cols[4][4];
-    matrix_cols(v, size, cols);
-    for (int c = 0; c < size; c++)
-        for (int r = 0; r < size; r++) m[c][r] = psp_cpu.v[cols[c][r]];
+/* A matrix sits in the registers as four columns 32 apart, or as rows when it is named transposed. */
+static inline void matrix_read(uint32_t v, int size, float m[4][4]) {
+    const float *p = &psp_cpu.v[((v >> 2) & 7) * 4];
+    if ((v >> 5) & 1) {
+        for (int c = 0; c < size; c++)
+            for (int r = 0; r < size; r++) m[c][r] = p[r * 32 + c];
+    } else for (int c = 0; c < size; c++) memcpy(m[c], p + c * 32, (size_t)size * sizeof(float));
 }
 
-static void matrix_write(uint32_t v, int size, const float m[4][4]) {
-    int cols[4][4];
-    matrix_cols(v, size, cols);
-    for (int c = 0; c < size; c++)
-        for (int r = 0; r < size; r++) psp_cpu.v[cols[c][r]] = m[c][r];
+static inline void matrix_write(uint32_t v, int size, const float m[4][4]) {
+    float *p = &psp_cpu.v[((v >> 2) & 7) * 4];
+    if ((v >> 5) & 1) {
+        for (int c = 0; c < size; c++)
+            for (int r = 0; r < size; r++) p[r * 32 + c] = m[c][r];
+    } else for (int c = 0; c < size; c++) memcpy(p + c * 32, m[c], (size_t)size * sizeof(float));
 }
 
 void psp_vmidt(uint32_t vd, int size) {
@@ -659,10 +665,15 @@ void psp_vmone(uint32_t vd, int size) {
     consume();
 }
 
-void psp_vmmov(uint32_t vd, uint32_t vs, int size) {
+static inline void vmmov_n(uint32_t vd, uint32_t vs, int size) {
     float tmp[4][4];
     matrix_read(vs, size, tmp);
     matrix_write(vd, size, tmp);
+}
+void psp_vmmov(uint32_t vd, uint32_t vs, int size) {
+    if (size == 4) vmmov_n(vd, vs, 4);
+    else if (size == 3) vmmov_n(vd, vs, 3);
+    else vmmov_n(vd, vs, size);
     consume();
 }
 
@@ -702,18 +713,38 @@ static void transform(uint32_t vd, uint32_t vs, uint32_t vt, int order, int homo
 void psp_vtfm(uint32_t vd, uint32_t vs, uint32_t vt, int size)  { transform(vd, vs, vt, size, 0); }
 void psp_vhtfm(uint32_t vd, uint32_t vs, uint32_t vt, int size) { transform(vd, vs, vt, size, 1); }
 
-void psp_vmmul(uint32_t vd, uint32_t vs, uint32_t vt, int size) {
-    float a[4][4], b[4][4], out[4][4];
-    matrix_read(vs, size, a);
+static inline void vmmul_n(uint32_t vd, uint32_t vs, uint32_t vt, int size) {
+    float a[4][4] = { { 0 } }, b[4][4], out[4][4];
     matrix_read(vt, size, b);
-
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    /* the same sums in the same order, one column of the result at a time */
+    matrix_read(vs ^ 0x20u, size, a);
+    float32x4_t k[4];
+    for (int i = 0; i < size; i++) k[i] = vld1q_f32(a[i]);
+    for (int c = 0; c < size; c++) {
+        float32x4_t sum = vdupq_n_f32(0.0f);
+        for (int i = 0; i < size; i++) {
+            /* rounded as the plain loop always was: four terms apart, fewer in one step */
+            if (size == 4) { const float32x4_t p = vmulq_n_f32(k[i], b[c][i]); sum = vaddq_f32(sum, p); }
+            else sum = vfmaq_n_f32(sum, k[i], b[c][i]);
+        }
+        vst1q_f32(out[c], sum);
+    }
+#else
+    matrix_read(vs, size, a);
     for (int c = 0; c < size; c++)
         for (int r = 0; r < size; r++) {
             float sum = 0.0f;
             for (int k = 0; k < size; k++) sum += a[r][k] * b[c][k];
             out[c][r] = sum;
         }
+#endif
     matrix_write(vd, size, out);
+}
+void psp_vmmul(uint32_t vd, uint32_t vs, uint32_t vt, int size) {
+    if (size == 4) vmmul_n(vd, vs, vt, 4);
+    else if (size == 3) vmmul_n(vd, vs, vt, 3);
+    else vmmul_n(vd, vs, vt, size);
     consume();
 }
 

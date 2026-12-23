@@ -699,6 +699,9 @@ static int put_pixel(uint8_t *o, int fmt, int luma, int cb, int cr) {
     return 2;
 }
 
+static void (*g_csc_hook)(uint32_t dest, uint32_t stride, int bytes_per_pixel, int w, int h);
+void psp_mpeg_set_csc_hook(void (*fn)(uint32_t dest, uint32_t stride, int bytes_per_pixel, int w, int h)) { g_csc_hook = fn; }
+
 static void hle_AvcCsc(void) {
     mpeg_ctx *m = find_mpeg(psp_arg(0));
     const uint32_t buf = psp_arg(1), range = psp_arg(2), stride = psp_arg(3), dest = psp_arg(4);
@@ -720,6 +723,7 @@ static void hle_AvcCsc(void) {
         for (int col = left; col < right; col++) o += put_pixel(o, m->pixfmt, yl[col], ul[col >> 1], vl[col >> 1]);
         psp_mem_write_block(dest + ((uint32_t)row * stride + (uint32_t)left) * (uint32_t)bytes, line, (uint32_t)(o - line));
     }
+    if (g_csc_hook) g_csc_hook(dest, stride, bytes, w, h);
     psp_ret(0);
 }
 

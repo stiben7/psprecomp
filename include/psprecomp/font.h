@@ -37,6 +37,12 @@ uint32_t psp_pgf_bits(const uint8_t *base, size_t limit_bytes, uint64_t pos, int
 typedef int (*psp_font_host_fn)(uint32_t code, psp_pgf_glyph *g, uint8_t *px, size_t cap);
 
 void psp_font_set_host(psp_font_host_fn fn);
+/* Called after each sceFontGetCharGlyphImage with where the glyph was drawn: buffer, bytes per
+   line, pixel format (0/1: 4-bit, 2: 8-bit, 3: 24-bit, 4: 32-bit), buffer size, top-left of the
+   bitmap and the character drawn (after any fallback). */
+typedef void (*psp_font_glyph_fn)(uint32_t buf, uint32_t bpl, int fmt, int bw, int bh, int x0, int y0,
+                                  uint32_t code, const psp_pgf_glyph *g);
+void psp_font_set_glyph_hook(psp_font_glyph_fn fn);
 
 #ifdef __cplusplus
 }

@@ -78,6 +78,7 @@ typedef struct {
 typedef struct { uint32_t signal_func, signal_arg, finish_func, finish_arg; int used; } ge_cb;
 
 static ge_queue g_queue[MAX_QUEUES];
+static uint64_t n_walks, n_walk_fail, n_walk_cmds, n_walk_pages, n_walk_us, n_raced, n_raced_lists, n_live;
 
 #define SNAP_MAX 0x100000u
 #define SNAP_MIN 0x10000u
@@ -255,6 +256,12 @@ void psp_ge_thread_report(FILE *out) {
     if (!g_threaded) return;
     fprintf(out, "  GE thread           the game waited for it %llu times, %.1f ms in all\n",
             (unsigned long long)g_waits, (double)g_wait_us / 1000.0);
+    if (n_walks)
+        fprintf(out, "  GE lists copied     %llu, %.0f commands and %.0f outside pages each, %.3f ms each; %llu not followed; "
+                     "%llu lists had %llu commands overwritten early; %llu read live\n",
+                (unsigned long long)n_walks, (double)n_walk_cmds / (double)n_walks, (double)n_walk_pages / (double)n_walks,
+                (double)n_walk_us / 1000.0 / (double)n_walks, (unsigned long long)n_walk_fail,
+                (unsigned long long)n_raced_lists, (unsigned long long)n_raced, (unsigned long long)n_live);
 }
 
 static uint64_t g_list_us, g_prim_us;
@@ -292,6 +299,107 @@ static uint32_t snap_take(int slot, uint32_t start, uint32_t len) {
     return len;
 }
 
+/* The block copied by snap_take starts at the list; the sub-lists it calls can lie anywhere (this game
+   keeps the poses of enemies, clothes and weapons in some), and the game writes the next frame's into
+   them while the GE thread still draws this one. So the list is followed when it is queued and every
+   1 KB page of commands outside the block is copied too. A list that cannot be followed is not copied
+   at all: DrawSync then waits until it is drawn. */
+#define PG_BITS   10
+#define PG_BYTES  (1u << PG_BITS)
+#define PG_HASH   16384u                /* a power of two, more than twice PG_MAX */
+#define PG_MAX    6000u
+#define WALK_MAX  2000000u
+typedef struct {
+    uint32_t key[PG_HASH];              /* page number + 1 */
+    uint16_t at[PG_HASH];
+    uint16_t used[PG_MAX];
+    uint32_t n;
+    uint8_t *data;
+} snap_pages;
+static snap_pages *g_pages[MAX_QUEUES];
+static const snap_pages *g_run_pages;
+static uint32_t g_run_pg_no, g_run_raced;
+static const uint8_t *g_run_pg;
+static uint32_t g_walk_base, g_walk_offset;   /* BASE and OFFSET outlive a list */
+
+static const uint8_t *pages_find(const snap_pages *g, uint32_t no) {
+    for (uint32_t h = (no * 2654435761u) >> 18; ; h = (h + 1) & (PG_HASH - 1)) {
+        if (!g->key[h]) return NULL;
+        if (g->key[h] == no + 1) return g->data + ((size_t)g->at[h] << PG_BITS);
+    }
+}
+
+static const uint8_t *pages_add(snap_pages *g, uint32_t no) {
+    uint32_t h = (no * 2654435761u) >> 18;
+    for (; g->key[h]; h = (h + 1) & (PG_HASH - 1))
+        if (g->key[h] == no + 1) return g->data + ((size_t)g->at[h] << PG_BITS);
+    const void *src = g->n < PG_MAX ? psp_mem_ptr(no << PG_BITS, PG_BYTES) : NULL;
+    if (!src) return NULL;
+    g->key[h] = no + 1;
+    g->at[h] = (uint16_t)g->n;
+    g->used[g->n] = (uint16_t)h;
+    uint8_t *d = g->data + ((size_t)g->n++ << PG_BITS);
+    memcpy(d, src, PG_BYTES);
+    return d;
+}
+
+static int snap_walk(int slot, uint32_t start, uint32_t len) {
+    snap_pages *g = g_pages[slot];
+    if (!g) {
+        g = (snap_pages *)calloc(1, sizeof *g);
+        if (!g) return 0;
+        g->data = (uint8_t *)malloc((size_t)PG_MAX << PG_BITS);
+        if (!g->data) { free(g); return 0; }
+        g_pages[slot] = g;
+    }
+    for (uint32_t i = 0; i < g->n; i++) g->key[g->used[i]] = 0;
+    g->n = 0;
+
+    const uint64_t t0 = psp_sched_now_us();
+    const uint32_t lo = start & PSP_ADDR_MASK;
+    uint32_t at = start, base = g_walk_base, off = g_walk_offset, stack[GE_STACK], pno = ~0u, sig = 0, n = 0;
+    const uint8_t *pg = NULL;
+    int sp = 0, have_sig = 0, ok = 0;
+#define WREL(a) (((((base & 0x0F0000u) << 8) | (a)) + off) & ~3u)
+    while (n++ < WALK_MAX) {
+        const uint32_t a = at & PSP_ADDR_MASK & ~3u, o = a - lo;
+        uint32_t w;
+        if (o <= len - 4u) memcpy(&w, g_snap[slot] + o, 4);
+        else {
+            if (a >> PG_BITS != pno) { pno = a >> PG_BITS; pg = pages_add(g, pno); if (!pg) break; }
+            memcpy(&w, pg + (a & (PG_BYTES - 1)), 4);
+        }
+        const uint32_t cmd = w >> 24, arg = w & 0x00FFFFFFu, here = at;
+        at += 4;
+        switch (cmd) {
+        case GE_JUMP: at = WREL(arg); break;
+        case GE_CALL: if (sp < GE_STACK) stack[sp++] = at; at = WREL(arg); break;
+        case GE_RET:  if (sp > 0) at = stack[--sp]; break;
+        case GE_BASE: base = arg; break;
+        case GE_OFFSET_ADDR: off = arg << 8; break;
+        case GE_ORIGIN_ADDR: off = here; break;
+        case GE_SIGNAL: sig = arg; have_sig = 1; continue;
+        case GE_END: {
+            if (!have_sig) { ok = 1; goto out; }
+            const uint32_t beh = (sig >> 16) & 0xFF, to = (((sig & 0xFFFF) << 16) | (arg & 0xFFFF)) & 0x0FFFFFFCu;
+            if (beh == SIG_JUMP || beh == SIG_CALL)        { if (beh == SIG_CALL && sp < GE_STACK) stack[sp++] = at; at = to; }
+            else if (beh == SIG_RJUMP || beh == SIG_RCALL) { if (beh == SIG_RCALL && sp < GE_STACK) stack[sp++] = at; at = here + to; }
+            else if (beh == SIG_OJUMP || beh == SIG_OCALL) { if (beh == SIG_OCALL && sp < GE_STACK) stack[sp++] = at; at = start + to; }
+            else if (beh == SIG_RET) { if (sp > 0) at = stack[--sp]; }
+            break;
+        }
+        default: break;
+        }
+        have_sig = 0;
+    }
+#undef WREL
+out:
+    g_walk_base = base; g_walk_offset = off;
+    n_walks++; n_walk_cmds += n; n_walk_pages += g->n; n_walk_us += psp_sched_now_us() - t0;
+    if (!ok) n_walk_fail++;
+    return ok;
+}
+
 static uint32_t list_word(uint32_t at) {
     if (g_run_len) {
         const uint32_t o = (at & PSP_ADDR_MASK) - g_run_base;
@@ -302,6 +410,15 @@ static uint32_t list_word(uint32_t at) {
             return w;
         }
         if (o < SNAP_MAX && o > g_run_over) g_run_over = o;
+        const uint32_t a = at & PSP_ADDR_MASK & ~3u, no = a >> PG_BITS;
+        if (no != g_run_pg_no) { g_run_pg_no = no; g_run_pg = pages_find(g_run_pages, no); }
+        if (g_run_pg) {
+            uint32_t w;
+            memcpy(&w, g_run_pg + (a & (PG_BYTES - 1)), 4);
+            if (w != psp_read32(at)) g_run_raced++;
+            return w;
+        }
+        n_live++;
     }
     return psp_read32(at);
 }
@@ -316,12 +433,16 @@ static void run_list(ge_queue *q) {
         g_run_base = q->start & PSP_ADDR_MASK;
         g_run_max = g_run_over = 0;
         g_run_len = sl;
+        g_run_pages = g_pages[slot];
+        g_run_pg_no = ~0u;
+        g_run_raced = 0;
         psp_gpu_set_overlay(g_run_base, sl, g_run_snap);
     }
     run_list_inner(q);
     if (sl) {
         psp_gpu_set_overlay(0, 0, NULL);
         g_run_len = 0;
+        if (g_run_raced) { n_raced += g_run_raced; n_raced_lists++; }
         snap_learn(q->start, (g_run_over > g_run_max ? g_run_over : g_run_max) + 4u);
     }
     g_list_us += psp_sched_now_us() - t0;
@@ -523,8 +644,11 @@ static void enqueue(int head) {
         q->used = 0;
         g_snap_len[slot] = 0;
         const uint32_t want = stall ? 0 : snap_want(start);
+        /* with nothing in flight the registers say where the last list left off */
+        if (g_job_head == g_job_tail && !g_worker_busy) { g_walk_base = psp_gpu_reg(GE_BASE); g_walk_offset = g_offset; }
         UNLOCK();
         if (want) snap = snap_take(slot, start, want);
+        if (snap && !snap_walk(slot, start, snap)) snap = 0;
         LOCK();
     }
 

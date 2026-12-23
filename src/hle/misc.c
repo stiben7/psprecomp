@@ -187,7 +187,9 @@ static void output(int blocking, int panned) {
             psp_sched_sleep_until(c->busy_until);
             now = psp_sched_now_us();
         }
-        c->busy_until = (c->busy_until > now ? c->busy_until : now) + buffer_us(c);
+        /* the hardware plays blocks end to end: count from the end of the last one, not from when this
+           thread happened to wake, or every block starts a little later and sound falls behind */
+        c->busy_until = (c->busy_until + 40000u > now ? c->busy_until : now) + buffer_us(c);
     }
     to_sink(ch, c, buf, lvol, rvol);
     psp_ret(c->samples);

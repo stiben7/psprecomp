@@ -541,16 +541,31 @@ static uint32_t iso_open(const char *guest, const char *rel, uint32_t flags, int
 static int (*g_io_redirect)(const char *guest, char *host, size_t cap);
 void psp_io_set_redirect(int (*fn)(const char *guest, char *host, size_t cap)) { g_io_redirect = fn; }
 
+/* A raw sector open ("sce_lbn...") of a file that was replaced: the host file, and where in it. */
+static int redirect_lbn(const char *guest, char *host, size_t cap, int64_t *base, int64_t *limit) {
+    const char *rel = g_io_redirect && g_iso ? disc_rel(guest) : NULL;
+    unsigned lbn, rsize;
+    if (!rel || sscanf(rel, "sce_lbn0x%x_size0x%x", &lbn, &rsize) != 2) return 0;
+    const umd_entry *e = umd_find_lbn(lbn);
+    char name[256];
+    if (!e || g_umd_dir[e - g_umd]) return 0;
+    snprintf(name, sizeof name, "disc0:/%s", e->path[0] == '/' ? e->path + 1 : e->path);
+    if (!g_io_redirect(name, host, cap)) return 0;
+    *base = (int64_t)(lbn - e->lba) * UMD_SECTOR;
+    *limit = rsize;
+    return 1;
+}
+
 static uint32_t do_open(const char *guest, uint32_t flags, int keep_on_error, int64_t *err) {
     char host[1024];
-    const int redirected = g_io_redirect && g_io_redirect(guest, host, sizeof host);
+    int64_t base = 0, limit = -1;
+    const int redirected = (g_io_redirect && g_io_redirect(guest, host, sizeof host)) || redirect_lbn(guest, host, sizeof host, &base, &limit);
     if (!redirected) {
         const char *r = disc_rel(guest);
         if (r && g_iso) return iso_open(guest, r, flags, keep_on_error, err);
         map_path(guest, host, sizeof host);
     }
 
-    int64_t base = 0, limit = -1;
     const char *rel = redirected ? NULL : disc_rel(guest);
     unsigned lbn, rsize;
     if (rel && sscanf(rel, "sce_lbn0x%x_size0x%x", &lbn, &rsize) == 2) {
@@ -854,7 +869,7 @@ static void hle_Getstat(void) {
     char guest[512], host[1024];
     psp_str(psp_arg(0), guest, sizeof guest);
     if (g_io_redirect && g_io_redirect(guest, host, sizeof host)) {
-        const int rc = fill_stat(host, psp_arg(1), NULL);
+        const int rc = fill_stat(host, psp_arg(1), disc_rel(guest));
         psp_ret(rc == 0 ? 0 : ERR_ENOENT);
         return;
     }

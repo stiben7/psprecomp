@@ -158,6 +158,8 @@ static open_font g_font[MAX_OPEN];
 static uint32_t  g_libs;
 static uint32_t  g_alt_char = 0x5F;
 static psp_font_host_fn g_host;
+static psp_font_glyph_fn g_glyph_hook;
+void psp_font_set_glyph_hook(psp_font_glyph_fn fn) { g_glyph_hook = fn; }
 
 void psp_font_set_host(psp_font_host_fn fn) { g_host = fn; }
 
@@ -339,6 +341,7 @@ static void hle_GetCharGlyphImage(void) {
         }
     }
     free(px);
+    if (g_glyph_hook) g_glyph_hook(buf, bpl, fmt, bw, bh, x0, y0, found, &g);
     psp_ret(0);
 }
 

@@ -18,6 +18,7 @@ static float    g_world[12], g_view[12], g_proj[16], g_tgen[12];
 static float    g_bone[8 * 12];
 static uint32_t g_world_i, g_view_i, g_proj_i, g_tgen_i, g_bone_i;
 static uint8_t  g_clut[1024];
+static uint32_t g_clut_load_bytes, g_clut_max_bytes;   /* last CLUT load size and the largest seen */
 static uint64_t g_clut_hash;
 static uint64_t g_pixels;
 static uint64_t c_tested, c_shaded, c_textured, c_linear, c_sprite_px, c_tri_px, c_blend, c_clear;
@@ -561,9 +562,13 @@ static uint32_t tex_extent(uint32_t w, uint32_t h, uint32_t bufw, int bpp, int s
     return m + 4;
 }
 
-static void fast_setup(void) {
+/* tex_only: set up texel reads alone. Texture decoding must not map the framebuffer and depth
+   buffer: on a GPU backend that marks the render target as read by the CPU, which forces a
+   full GPU sync and readback for every texture decoded (city hitches on Android). */
+static void fast_setup_ex(int tex_only) {
     F.ok = F.tex_ok = 0; F.fb = F.zb = NULL; F.tbase = NULL;
-    if (g_ref || !g_fbw) return;
+    if (g_ref || (!g_fbw && !tex_only)) return;
+    if (tex_only) goto tex;
     F.bpp = g_psm == 3 ? 4 : 2;
     F.fbw = g_fbw;
     uint32_t fb_bytes = ((uint32_t)g_sy1 * g_fbw + (uint32_t)g_sx1 + 1) * (uint32_t)F.bpp;
@@ -575,6 +580,7 @@ static void fast_setup(void) {
         if (!F.zb) return;
         F.zbw = g_zbw;
     }
+tex:
     if (g_tex) {
         static const int bpp_of[11] = { 16, 16, 16, 32, 4, 8, 16, 32, 0, 0, 0 };
         F.tpsm = (int)(R[0xC3] & 0xF);
@@ -602,6 +608,7 @@ static void fast_setup(void) {
     }
     F.ok = 1;
 }
+static void fast_setup(void) { fast_setup_ex(0); }
 
 static inline uint16_t ld16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static inline uint32_t ld32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -990,7 +997,10 @@ static void tex_gen(int mode, const raw_vertex *rv, const float wn[3], vtx *o) {
     if (su == 0 && sv == 0) { su = sv = 1.0f; }
     float uv[2];
     if (mode == 2) {
+        /* shade mapping makes U and V from two lights; the hardware ignores the UV scale here
+           (applying it tiled the planet glow 4x into a grid of dark spots) */
         psp_ge_shade_map(R, wn, uv);
+        su = sv = 1.0f;
     } else {
         float src[3], t[3];
         switch ((R[0xC0] >> 8) & 3) {
@@ -1009,6 +1019,7 @@ static void tex_gen(int mode, const raw_vertex *rv, const float wn[3], vtx *o) {
         const float q = t[2] != 0.0f ? t[2] : 1.0f;
         uv[0] = t[0] / q;
         uv[1] = t[1] / q;
+        su = sv = 1.0f;   /* the matrix places the texture; the UV scale is for plain UVs only */
     }
     o->u = uv[0] * su * (float)tex_w(0);
     o->v = uv[1] * sv * (float)tex_h(0);
@@ -1685,7 +1696,7 @@ static void fill_hw_state(psp_gpu_state *st) {
 
 void psp_gpu_decode_texture(uint32_t *out) {
     const uint32_t w = tex_w(0), h = tex_h(0);
-    fast_setup();
+    fast_setup_ex(1);
     for (uint32_t y = 0; y < h; y++)
         for (uint32_t x = 0; x < w; x++)
             out[y * w + x] = F.ok && g_tex ? fast_texel(x, y) : fetch_texel(x, y);
@@ -1701,6 +1712,30 @@ static uint64_t hash_bytes(uint64_t h, const uint8_t *p, size_t n) {
     }
     for (; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
     return h;
+}
+
+/* What a PPSSPP-format texture pack hashes for the current texture (level 0): the texture's own
+   bytes as PPSSPP measures them, and the palette with the sizes PPSSPP uses for its hash. */
+typedef struct {
+    const uint8_t *data;  uint32_t w, h, bufw, bpp_bits, dim, psm;
+    const uint8_t *clut;  uint32_t clut_load, clut_max, clut_base_bytes, cmode;
+} psp_tex_raw;
+int psp_gpu_tex_raw(psp_tex_raw *o) {
+    static const int bits[11] = { 16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8 };
+    const uint32_t psm = R[0xC3] & 0xF;
+    if (psm > 10) return 0;
+    o->psm = psm; o->w = tex_w(0); o->h = tex_h(0); o->bufw = tex_bufw(0); o->bpp_bits = (uint32_t)bits[psm];
+    o->dim = R[0xB8] & 0xF0F;
+    const uint32_t bw = o->bufw < o->w ? o->bufw : o->w;
+    const uint32_t span = o->bufw <= o->w ? (o->bufw * o->h + (o->w - o->bufw)) * o->bpp_bits / 8
+                                          : o->bufw * o->h * o->bpp_bits / 8;
+    (void)bw;
+    o->data = mem(tex_addr(0), span ? span : 1);
+    o->clut = g_clut; o->clut_load = g_clut_load_bytes; o->clut_max = g_clut_max_bytes;
+    const uint32_t cfmt = R[0xC5] & 3, start = ((R[0xC5] >> 16) & 0x1F) << 4;
+    o->clut_base_bytes = start * (cfmt == 3 ? 4u : 2u);
+    o->cmode = R[0xC5];
+    return o->data != NULL;
 }
 
 uint64_t psp_gpu_texture_hash(void) {
@@ -1829,8 +1864,12 @@ void psp_gpu_cmd(uint32_t cmd, uint32_t arg) {
         uint32_t n = (arg & 0x3F) * 32;
         uint32_t src = (R[0xB0] & 0xFFFFF0u) | ((R[0xB1] & 0x0F0000u) << 8);
         uint8_t *p = mem(src, n);
-        if (p && n <= sizeof g_clut) memcpy(g_clut, p, n);
+        const int same = g_clut_hash && (!p || n > sizeof g_clut || !memcmp(g_clut, p, n));
+        if (!same && p && n <= sizeof g_clut) memcpy(g_clut, p, n);
+        g_clut_load_bytes = n;
+        if (n > g_clut_max_bytes) g_clut_max_bytes = n;
 
+        if (same) break;
         uint64_t h = 0xCBF29CE484222325ull;
         for (size_t i = 0; i < sizeof g_clut; i++) h = (h ^ g_clut[i]) * 1099511628211ull;
         g_clut_hash = h;

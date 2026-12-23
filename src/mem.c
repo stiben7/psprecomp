@@ -8,17 +8,19 @@
 
 psp_memory psp_mem;
 uint64_t   psp_mem_bad_access;
+psp_mem_direct psp_mem_fast;
+static void direct_update(void);
 
 static uint32_t g_wwatch;
 static int g_whits;
-void psp_mem_watch_write(uint32_t addr) { g_wwatch = addr; g_whits = 0; }
+void psp_mem_watch_write(uint32_t addr) { g_wwatch = addr; g_whits = 0; direct_update(); }
 int psp_mem_watch_hits(void) { return g_whits; }
 
 static void (*g_watch_hook)(uint32_t addr, uint32_t value);
 void psp_mem_set_watch_hook(void (*fn)(uint32_t addr, uint32_t value)) { g_watch_hook = fn; }
 
 static void (*g_wtrace)(uint32_t addr, uint32_t width, uint32_t value);
-void psp_mem_trace_writes(void (*fn)(uint32_t addr, uint32_t width, uint32_t value)) { g_wtrace = fn; }
+void psp_mem_trace_writes(void (*fn)(uint32_t addr, uint32_t width, uint32_t value)) { g_wtrace = fn; direct_update(); }
 
 uint64_t psp_count_n[PSP_COUNT_MAX];
 uint32_t psp_count_addr[PSP_COUNT_MAX];
@@ -43,9 +45,10 @@ static uint32_t g_rwatch[MAX_RWATCH];
 static int g_rwatch_n;
 static void (*g_rwatch_hook)(uint32_t watched, uint32_t addr);
 void psp_mem_watch_read(uint32_t addr) {
-    if (!addr) { g_rwatch_n = 0; return; }
+    if (!addr) { g_rwatch_n = 0; direct_update(); return; }
     for (int i = 0; i < g_rwatch_n; i++) if (g_rwatch[i] == addr) return;
     if (g_rwatch_n < MAX_RWATCH) g_rwatch[g_rwatch_n++] = addr;
+    direct_update();
 }
 void psp_mem_set_read_watch_hook(void (*fn)(uint32_t watched, uint32_t addr)) { g_rwatch_hook = fn; }
 
@@ -96,10 +99,12 @@ int psp_mem_init(void) {
         return -1;
     }
     psp_mem_bad_access = 0;
+    direct_update();
     return 0;
 }
 
 void psp_mem_free(void) {
+    psp_mem_fast.lim_r = psp_mem_fast.lim_w = 0;
     free(psp_mem.ram);
     free(psp_mem.vram);
     free(psp_mem.scratch);
@@ -109,12 +114,21 @@ void psp_mem_free(void) {
 static uint8_t *g_module;
 static uint32_t g_module_base, g_module_size;
 
+/* the last three bytes take the slow way, so one limit serves every width */
+static void direct_update(void) {
+    const uint32_t lim = psp_mem.ram && !g_module_size ? PSP_RAM_SIZE - 3u : 0u;
+    psp_mem_fast.ram = psp_mem.ram;
+    psp_mem_fast.lim_r = g_rwatch_n ? 0u : lim;
+    psp_mem_fast.lim_w = g_wwatch || g_wtrace ? 0u : lim;
+}
+
 int psp_mem_map_module(uint32_t base, uint32_t size) {
     free(g_module);
     g_module = (uint8_t *)calloc(1, size ? size : 1);
-    if (!g_module) { g_module_size = 0; return -1; }
+    if (!g_module) { g_module_size = 0; direct_update(); return -1; }
     g_module_base = base;
     g_module_size = size;
+    direct_update();
     return 0;
 }
 
@@ -168,10 +182,10 @@ void *psp_mem_ptr(uint32_t addr, uint32_t size) {
     memcpy(&v, p, sizeof v);                         \
     return v;
 
-uint8_t  psp_read8 (uint32_t addr) { READ_BODY(uint8_t)  }
-uint16_t psp_read16(uint32_t addr) { READ_BODY(uint16_t) }
-uint32_t psp_read32(uint32_t addr) { READ_BODY(uint32_t) }
-float    psp_read_f32(uint32_t addr) { READ_BODY(float)  }
+uint8_t  psp_read8_slow(uint32_t addr) { READ_BODY(uint8_t)  }
+uint16_t psp_read16_slow(uint32_t addr) { READ_BODY(uint16_t) }
+uint32_t psp_read32_slow(uint32_t addr) { READ_BODY(uint32_t) }
+float    psp_read_f32_slow(uint32_t addr) { READ_BODY(float)  }
 
 #define WRITE_BODY(TYPE)                             \
     void *p;                                         \
@@ -186,10 +200,10 @@ float    psp_read_f32(uint32_t addr) { READ_BODY(float)  }
       note_write(addr, (uint32_t)sizeof(TYPE), v_); }            \
     memcpy(p, &val, sizeof(TYPE));
 
-void psp_write8 (uint32_t addr, uint8_t  val) { WRITE_BODY(uint8_t)  }
-void psp_write16(uint32_t addr, uint16_t val) { WRITE_BODY(uint16_t) }
-void psp_write32(uint32_t addr, uint32_t val) { WRITE_BODY(uint32_t) }
-void psp_write_f32(uint32_t addr, float  val) { WRITE_BODY(float)    }
+void psp_write8_slow(uint32_t addr, uint8_t  val) { WRITE_BODY(uint8_t)  }
+void psp_write16_slow(uint32_t addr, uint16_t val) { WRITE_BODY(uint16_t) }
+void psp_write32_slow(uint32_t addr, uint32_t val) { WRITE_BODY(uint32_t) }
+void psp_write_f32_slow(uint32_t addr, float  val) { WRITE_BODY(float)    }
 
 int psp_mem_write_block(uint32_t addr, const void *src, uint32_t len) {
     void *p = psp_mem_ptr(addr, len);
