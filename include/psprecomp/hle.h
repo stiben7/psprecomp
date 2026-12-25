@@ -189,6 +189,12 @@ void psp_adhoc_reset(void);
 void psp_io_set_ms_log(void (*fn)(const char *line));
 /* Sees (and may change) what a read from the memory stick returns, before the game gets it. */
 void psp_io_set_read_hook(void (*fn)(const char *name, uint8_t *data, size_t len));
+/* Read overlays: data that replaces the disc image at [at, at + len) (not copied: keep it). It applies to one read
+   at a time, once armed: the next read that starts in at's sector, and the reads that carry straight on from it. */
+void psp_io_set_read_overlay(int64_t at, const void *data, int64_t len);   /* also for a mod's replacement of that file */
+void psp_io_arm_read_overlay(int64_t at);
+/* Copies n bytes of the disc image at off; returns how many. */
+size_t psp_io_iso_peek(int64_t off, void *dst, size_t n);
 void psp_io_set_ms_root(const char *dir);
 
 typedef struct {

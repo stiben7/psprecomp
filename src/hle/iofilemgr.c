@@ -56,6 +56,7 @@ typedef struct {
 
     int     iso;
     int64_t pos;
+    int64_t disc_at;   /* a disc file a mod replaced: where that file starts in the disc image, plus 1 (0: none) */
 
     int      ms;
     char     name[96];
@@ -544,6 +545,7 @@ static int (*g_io_redirect)(const char *guest, char *host, size_t cap);
 void psp_io_set_redirect(int (*fn)(const char *guest, char *host, size_t cap)) { g_io_redirect = fn; }
 
 /* A raw sector open ("sce_lbn...") of a file that was replaced: the host file, and where in it. */
+static int64_t g_redirect_disc_at;   /* from the last redirect_lbn: where the replaced file starts in the disc image, plus 1 */
 static int redirect_lbn(const char *guest, char *host, size_t cap, int64_t *base, int64_t *limit) {
     const char *rel = g_io_redirect && g_iso ? disc_rel(guest) : NULL;
     unsigned lbn, rsize;
@@ -555,12 +557,14 @@ static int redirect_lbn(const char *guest, char *host, size_t cap, int64_t *base
     if (!g_io_redirect(name, host, cap)) return 0;
     *base = (int64_t)(lbn - e->lba) * UMD_SECTOR;
     *limit = rsize;
+    g_redirect_disc_at = (int64_t)e->lba * UMD_SECTOR + 1;
     return 1;
 }
 
 static uint32_t do_open(const char *guest, uint32_t flags, int keep_on_error, int64_t *err) {
     char host[1024];
     int64_t base = 0, limit = -1;
+    g_redirect_disc_at = 0;
     const int redirected = (g_io_redirect && g_io_redirect(guest, host, sizeof host)) || redirect_lbn(guest, host, sizeof host, &base, &limit);
     if (!redirected) {
         const char *r = disc_rel(guest);
@@ -610,6 +614,7 @@ static uint32_t do_open(const char *guest, uint32_t flags, int keep_on_error, in
     }
 
     const uint32_t fd = new_fd(f, base, limit, 0);
+    if (g_redirect_disc_at && (int32_t)fd >= 3 && fd - 3 < MAX_FILES) g_file[fd - 3].disc_at = g_redirect_disc_at;
     if (g_ms_open_name && (int32_t)fd >= 3 && fd - 3 < MAX_FILES) {
         io_file *h = &g_file[fd - 3];
         h->ms = 1;
@@ -666,6 +671,42 @@ static void hle_Close(void) {
     psp_ret(0);
 }
 
+#define MAX_OV 16
+/* Read overlays: data that replaces the disc image at [at, at + len), for one read at a time. Arming one makes the next
+   read that starts in the sector holding 'at' take it, along with the reads that carry straight on from it; any other
+   read (a neighbour's, which may share the last sectors) gets the disc. It disarms once the whole of it has been read. */
+static struct { const uint8_t *data; int64_t at, len, next; int armed; void *h; } g_ov[MAX_OV];   /* at: in the disc image (a mod's replacement file is read at the same places) */
+static int g_nov;
+void psp_io_set_read_overlay(int64_t at, const void *data, int64_t len) {
+    int i = 0;
+    while (i < g_nov && g_ov[i].at != at) i++;
+    if (!data || len <= 0) { if (i < g_nov) g_ov[i] = g_ov[--g_nov]; return; }
+    if (i == g_nov) { if (g_nov == MAX_OV) return; g_nov++; }
+    g_ov[i].at = at; g_ov[i].data = (const uint8_t *)data; g_ov[i].len = len; g_ov[i].armed = 0; g_ov[i].h = NULL;
+}
+void psp_io_arm_read_overlay(int64_t at) {
+    for (int i = 0; i < g_nov; i++) if (g_ov[i].at == at) { g_ov[i].armed = 1; g_ov[i].h = NULL; }
+}
+/* patches a read of n bytes of the disc image at a into buf */
+static void ov_apply(void *h, int iso, int64_t a, uint8_t *buf, size_t n) {
+    for (int o = 0; o < g_nov; o++) {
+        const int64_t at = g_ov[o].at, len = g_ov[o].len;
+        int take = 0;
+        if (g_ov[o].h == h && h && a == g_ov[o].next) take = 1;                                   /* carries straight on */
+        else if (g_ov[o].armed && a <= at && a + (int64_t)n > at) take = 1;   /* a read that covers its start */
+        if (!take) continue;
+        const int64_t lo = a > at ? a : at, hi = a + (int64_t)n < at + len ? a + (int64_t)n : at + len;
+        if (hi > lo) memcpy(buf + (lo - a), g_ov[o].data + (lo - at), (size_t)(hi - lo));
+        (void)iso;
+        static int logged;
+        if (logged++ < 32) fprintf(stderr, "io-overlay: read %zu bytes at %llX: %lld of them from the overlay (+%lld)\n", n, (long long)a, (long long)(hi > lo ? hi - lo : 0), (long long)(lo - at));
+        g_ov[o].armed = 0;
+        if (a + (int64_t)n >= at + len) g_ov[o].h = NULL;   /* all of it read */
+        else { g_ov[o].h = h; g_ov[o].next = a + (int64_t)n; }
+    }
+}
+size_t psp_io_iso_peek(int64_t off, void *dst, size_t n) { return g_iso ? iso_copy(off, dst, n) : 0; }
+
 static int64_t do_read(io_file *h, uint32_t dst, uint32_t size) {
     if (!h->f && !h->iso) return (int64_t)(int32_t)ERR_BADF;
     if (h->iso && !g_iso) return (int64_t)(int32_t)ERR_BADF;
@@ -681,7 +722,9 @@ static int64_t do_read(io_file *h, uint32_t dst, uint32_t size) {
     if (!tmp) return (int64_t)(int32_t)SCE_KERNEL_ERROR_NO_MEMORY;
 
     const uint64_t t0 = h->ms ? psp_sched_now_us() : 0;
+    const int64_t from = !g_nov ? -1 : h->iso ? h->base + h->pos : h->disc_at ? h->disc_at - 1 + ftell64(h->f) : -1;
     size_t got = h->iso ? iso_copy(h->base + h->pos, tmp, size) : fread(tmp, 1, size, h->f);
+    if (got && from >= 0) ov_apply(h, h->iso, from, tmp, got);
     if (h->ms) { h->reads++; h->bytes += got; h->read_us += psp_sched_now_us() - t0; }
     if (h->iso) h->pos += (int64_t)got;
     if (got && h->ms && g_read_hook) g_read_hook(h->name, tmp, got);
