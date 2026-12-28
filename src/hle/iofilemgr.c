@@ -446,6 +446,11 @@ static int file_log(void) {
 void psp_io_set_ms_log(void (*fn)(const char *line)) { g_ms_log = fn; }
 static void (*g_read_hook)(const char *name, uint8_t *data, size_t len);
 void psp_io_set_read_hook(void (*fn)(const char *name, uint8_t *data, size_t len)) { g_read_hook = fn; }
+/* every read from the disc image: where (byte offset in the image) and how much; and running totals of all reads */
+static void (*g_disc_observer)(int64_t at, size_t len);
+static uint64_t g_rd_n, g_rd_bytes, g_rd_ns;
+void psp_io_set_disc_observer(void (*fn)(int64_t at, size_t len)) { g_disc_observer = fn; }
+void psp_io_read_totals(uint64_t *reads, uint64_t *bytes, uint64_t *us) { *reads = g_rd_n; *bytes = g_rd_bytes; *us = g_rd_ns; }
 
 static int tracing(void) {
     if (g_trace < 0) g_trace = getenv("PSPRECOMP_IO_TRACE") != NULL;
@@ -671,7 +676,7 @@ static void hle_Close(void) {
     psp_ret(0);
 }
 
-#define MAX_OV 16
+#define MAX_OV 256
 /* Read overlays: data that replaces the disc image at [at, at + len), for one read at a time. Arming one makes the next
    read that starts in the sector holding 'at' take it, along with the reads that carry straight on from it; any other
    read (a neighbour's, which may share the last sectors) gets the disc. It disarms once the whole of it has been read. */
@@ -706,6 +711,22 @@ static void ov_apply(void *h, int iso, int64_t a, uint8_t *buf, size_t n) {
     }
 }
 size_t psp_io_iso_peek(int64_t off, void *dst, size_t n) { return g_iso ? iso_copy(off, dst, n) : 0; }
+/* Diagnostic: places in the disc image to watch. A read that covers one, or lands in the 512 KB after it, is logged
+   with its size, the file and the game code that asked (ra). */
+static int64_t g_watch[32]; static int g_nwatch;
+void psp_io_watch(int64_t at) { if (at < 0) { g_nwatch = 0; return; } if (g_nwatch < 32) g_watch[g_nwatch++] = at; }
+static void watch_read(io_file *h, int64_t a, uint32_t size, uint32_t dst) {
+    static int said;
+    for (int i = 0; i < g_nwatch && said < 400; i++) {
+        const int64_t w = g_watch[i];
+        if ((a <= w && a + (int64_t)size > w) || (a > w && a < w + 0x80000)) {
+            said++;
+            fprintf(stderr, "io-watch: read %u bytes at %llX (watch %d %+lld) file '%s' base %llX to %08X, ra %08X\n", size, (long long)a, i,
+                    (long long)(a - w), h->name, (long long)h->base, dst, psp_cpu.r[31]);
+            return;
+        }
+    }
+}
 
 static int64_t do_read(io_file *h, uint32_t dst, uint32_t size) {
     if (!h->f && !h->iso) return (int64_t)(int32_t)ERR_BADF;
@@ -721,9 +742,12 @@ static int64_t do_read(io_file *h, uint32_t dst, uint32_t size) {
     uint8_t *tmp = (uint8_t *)malloc(size);
     if (!tmp) return (int64_t)(int32_t)SCE_KERNEL_ERROR_NO_MEMORY;
 
-    const uint64_t t0 = h->ms ? psp_sched_now_us() : 0;
+    const uint64_t t0 = psp_sched_now_us();
     const int64_t from = !g_nov ? -1 : h->iso ? h->base + h->pos : h->disc_at ? h->disc_at - 1 + ftell64(h->f) : -1;
+    if (g_nwatch) { const int64_t wa = h->iso ? h->base + h->pos : h->disc_at ? h->disc_at - 1 + ftell64(h->f) : -1; if (wa >= 0) watch_read(h, wa, size, dst); }
+    if (g_disc_observer) { const int64_t da = h->iso ? h->base + h->pos : h->disc_at ? h->disc_at - 1 + ftell64(h->f) : -1; if (da >= 0) g_disc_observer(da, size); }
     size_t got = h->iso ? iso_copy(h->base + h->pos, tmp, size) : fread(tmp, 1, size, h->f);
+    g_rd_n++; g_rd_bytes += got; g_rd_ns += psp_sched_now_us() - t0;
     if (got && from >= 0) ov_apply(h, h->iso, from, tmp, got);
     if (h->ms) { h->reads++; h->bytes += got; h->read_us += psp_sched_now_us() - t0; }
     if (h->iso) h->pos += (int64_t)got;

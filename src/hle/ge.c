@@ -477,9 +477,16 @@ static void run_list_inner(ge_queue *q) {
             uint32_t count = arg & 0xFFFF;
             g_ge.prims[type]++;
             g_ge.vertices += count;
-            { uint64_t t1 = psp_sched_now_us();
-              psp_gpu_prim(type, count, g_vaddr, g_iaddr);
-              g_prim_us += psp_sched_now_us() - t1; }
+            {   /* timed one draw in 64, for the share shown in the report: two clock reads for every draw
+                   were some 10,000 a frame, 3% of this thread */
+                static unsigned nth;
+                if (++nth & 63u) psp_gpu_prim(type, count, g_vaddr, g_iaddr);
+                else {
+                    const uint64_t t1 = psp_sched_now_us();
+                    psp_gpu_prim(type, count, g_vaddr, g_iaddr);
+                    g_prim_us += (psp_sched_now_us() - t1) * 64u;
+                }
+            }
 
             if ((psp_gpu_reg(GE_VTYPE) >> 11) & 3) g_iaddr += psp_gpu_index_bytes(count);
             else                                    g_vaddr += psp_gpu_vertex_bytes(count);
