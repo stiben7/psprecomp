@@ -646,6 +646,11 @@ static int redirect_lbn(const char *guest, char *host, size_t cap, int64_t *base
     return 1;
 }
 
+/* The last open found no such file. A game that retries a failed read "in case the memory stick was busy" can
+   ask this to give up at once on a file that is simply not there. */
+static int g_last_open_missing;
+int psp_io_last_open_missing(void) { return g_last_open_missing; }
+
 static uint32_t do_open(const char *guest, uint32_t flags, int keep_on_error, int64_t *err) {
     char host[1024];
     int64_t base = 0, limit = -1;
@@ -702,11 +707,12 @@ static uint32_t do_open(const char *guest, uint32_t flags, int keep_on_error, in
         g_ms_open_name = guest;
     }
     if (!(f || mem)) {
-
+        g_last_open_missing = 1;
         *err = (int64_t)(int32_t)ERR_ENOENT;
         if (!keep_on_error) return ERR_ENOENT;
     }
 
+    g_last_open_missing = 0;
     const uint32_t fd = new_fd(f, base, limit, 0);
     if (mem && (int32_t)fd >= 3 && fd - 3 < MAX_FILES) g_file[fd - 3].mem = mem;
     if (g_redirect_disc_at && (int32_t)fd >= 3 && fd - 3 < MAX_FILES) g_file[fd - 3].disc_at = g_redirect_disc_at;

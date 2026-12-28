@@ -624,7 +624,24 @@ static void hle_AvcDecodeYCbCr(void) {
         }
         if (m->vdec) {
             psp_video_frame f;
+            const uint64_t t0 = psp_wall_us();
             const int r = g_vcodec->decode(m->vdec, m->cur_video_b, (int)m->cur_video.size, m->cur_video.pts, &f);
+            {   /* movie pacing: how long each decode took, how far apart the calls are, and how often no picture came */
+                static uint64_t last, n, none, slow, sum_us, max_us, gap_max, late;
+                const uint64_t t1 = psp_wall_us(), d = t1 - t0, gap = last ? t0 - last : 0;
+                last = t0; n++; sum_us += d;
+                if (d > max_us) max_us = d;
+                if (gap > gap_max) gap_max = gap;
+                if (r == 0) none++;
+                if (d > 8000) slow++;
+                if (gap > 40000) late++;
+                if (n % 150 == 0) {
+                    mlog("video pace: 150 pictures: decode avg %.1f ms, worst %.1f ms, %llu over 8 ms; %llu calls gave no picture; calls up to %.1f ms apart, %llu over 40 ms",
+                         (double)sum_us / 150000.0, (double)max_us / 1000.0, (unsigned long long)slow, (unsigned long long)none,
+                         (double)gap_max / 1000.0, (unsigned long long)late);
+                    none = slow = sum_us = max_us = gap_max = late = 0;
+                }
+            }
             if (r == 1) { ycc_store(m, target, &f); got = 1; }
             else if (r < 0) {
                 mlog("video: the codec failed; black pictures from here");
