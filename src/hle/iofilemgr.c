@@ -55,6 +55,7 @@ typedef struct {
     int64_t limit;
 
     int     iso;
+    const uint8_t *mem;   /* a preloaded file: its bytes (f is NULL, pos and limit are used as for the disc image) */
     int64_t pos;
     int64_t disc_at;   /* a disc file a mod replaced: where that file starts in the disc image, plus 1 (0: none) */
 
@@ -85,6 +86,7 @@ typedef struct {
     int iso;
     int cursor;
     int ms;
+    int pre;   /* listed from the preloaded folder */
 } io_dir;
 
 static io_file g_file[MAX_FILES];
@@ -510,6 +512,84 @@ static void map_path(const char *guest, char *out, size_t cap) {
 
 void psp_io_host_path(const char *guest, char *out, size_t cap) { map_path(guest, out, cap); }
 
+/* A folder of small files the game opens again and again (downloaded content: over 400 opens in one loading step).
+   Android checks every open on shared storage, about 1.5 ms each, so a thread reads the folder into memory once and
+   opens and listings are answered from there. Until it is ready, or if the folder changes, files are opened as usual.
+   The memory is never freed: files may still be open on it. */
+#ifndef _WIN32
+#define PRE_MAX   1024
+#define PRE_BYTES (96u << 20)
+typedef struct { char name[256]; struct stat st; int have_st; uint8_t *data; } pre_entry;
+static char       g_pre_guest[256], g_pre_host[1024];   /* the folder as the game names it (no slash at the end), and on the host */
+static pre_entry *g_pre;
+static int        g_pre_n;
+static time_t     g_pre_mtime;
+static int        g_pre_ready;   /* atomic: 1 once everything above is final */
+
+static void *pre_thread(void *arg) {
+    (void)arg;
+    const uint64_t t0 = host_us();
+    struct stat ds;
+    DIR *d = stat(g_pre_host, &ds) == 0 ? opendir(g_pre_host) : NULL;
+    pre_entry *v = d ? (pre_entry *)calloc(PRE_MAX, sizeof *v) : NULL;
+    int n = 0, files = 0, whole = 1;
+    size_t total = 0;
+    struct dirent *e;
+    while (v && (e = readdir(d)) != NULL) {
+        if (n == PRE_MAX || strlen(e->d_name) >= sizeof v->name) { whole = 0; break; }
+        pre_entry *x = &v[n++];
+        char path[1300];
+        snprintf(x->name, sizeof x->name, "%s", e->d_name);
+        snprintf(path, sizeof path, "%s/%s", g_pre_host, e->d_name);
+        x->have_st = stat(path, &x->st) == 0;
+        if (!x->have_st || !S_ISREG(x->st.st_mode) || x->st.st_size <= 0 || (uint64_t)x->st.st_size > PRE_BYTES - total) continue;
+        const size_t len = (size_t)x->st.st_size;
+        FILE *f = fopen(path, "rb");
+        uint8_t *b = f ? (uint8_t *)malloc(len) : NULL;
+        if (b && fread(b, 1, len, f) == len) { x->data = b; total += len; files++; }
+        else free(b);
+        if (f) fclose(f);
+    }
+    if (d) closedir(d);
+    if (!v || !whole) {
+        if (v) fprintf(stderr, "psprecomp: %s holds too many files to keep in memory\n", g_pre_guest);
+        for (int i = 0; i < n; i++) free(v[i].data);
+        free(v);
+        return NULL;
+    }
+    g_pre = v; g_pre_n = n; g_pre_mtime = ds.st_mtime;
+    __atomic_store_n(&g_pre_ready, 1, __ATOMIC_RELEASE);
+    fprintf(stderr, "psprecomp: %s kept in memory: %d files, %.1f MB, read in %.1f s\n", g_pre_guest, files, total / 1048576.0,
+            (host_us() - t0) / 1e6);
+    return NULL;
+}
+
+/* the part of a guest path after the preloaded folder ("" for the folder itself), or NULL */
+static const char *pre_rel(const char *guest) {
+    if (!__atomic_load_n(&g_pre_ready, __ATOMIC_ACQUIRE)) return NULL;
+    const size_t n = strlen(g_pre_guest);
+    if (strncasecmp(guest, g_pre_guest, n) || (guest[n] && guest[n] != '/')) return NULL;
+    guest += n;
+    while (*guest == '/') guest++;
+    return guest;
+}
+/* something in the folder is about to change: back to the real files */
+static void pre_touch(const char *guest) {
+    if (!pre_rel(guest)) return;
+    __atomic_store_n(&g_pre_ready, 0, __ATOMIC_RELEASE);
+    fprintf(stderr, "psprecomp: %s changed, files are read from storage again\n", g_pre_guest);
+}
+static const uint8_t *pre_open(const char *guest, int64_t *len) {
+    const char *rel = pre_rel(guest);
+    if (!rel || !*rel) return NULL;
+    for (int i = 0; i < g_pre_n; i++)
+        if (g_pre[i].data && !strcasecmp(g_pre[i].name, rel)) { *len = (int64_t)g_pre[i].st.st_size; return g_pre[i].data; }
+    return NULL;
+}
+#else
+static void pre_touch(const char *guest) { (void)guest; }
+#endif
+
 static uint32_t new_fd(FILE *f, int64_t base, int64_t limit, int iso) {
     for (int i = 0; i < MAX_FILES; i++) {
         if (g_file[i].used) continue;
@@ -571,7 +651,14 @@ static uint32_t do_open(const char *guest, uint32_t flags, int keep_on_error, in
     int64_t base = 0, limit = -1;
     g_redirect_disc_at = 0;
     const int redirected = (g_io_redirect && g_io_redirect(guest, host, sizeof host)) || redirect_lbn(guest, host, sizeof host, &base, &limit);
+    const uint8_t *mem = NULL;
     if (!redirected) {
+        if (flags & (PSP_O_WRONLY | PSP_O_APPEND | PSP_O_CREAT | PSP_O_TRUNC)) pre_touch(guest);
+#ifndef _WIN32
+        else mem = pre_open(guest, &limit);
+#endif
+    }
+    if (!redirected && !mem) {
         const char *r = disc_rel(guest);
         if (r && g_iso) return iso_open(guest, r, flags, keep_on_error, err);
         map_path(guest, host, sizeof host);
@@ -600,25 +687,28 @@ static uint32_t do_open(const char *guest, uint32_t flags, int keep_on_error, in
     else if (flags & PSP_O_APPEND)                mode = "ab";
     else if (flags & (PSP_O_WRONLY | PSP_O_RDWR)) mode = "r+b";
 
-    FILE *f = fopen(host, mode);
+    FILE *f = mem ? NULL : fopen(host, mode);
 
-    if (!f && (flags & PSP_O_CREAT)) f = fopen(host, "w+b");
+    if (!f && !mem && (flags & PSP_O_CREAT)) f = fopen(host, "w+b");
     *err = 0;
-    if (tracing()) fprintf(stderr, "sceIoOpen(%s, 0x%X)%s\n", guest, flags, f ? "" : " -> not found");
+    if (tracing()) fprintf(stderr, "sceIoOpen(%s, 0x%X)%s\n", guest, flags, (f || mem) ? "" : " -> not found");
     g_ms_open_name = NULL;
     if (g_ms_log && (!strncmp(guest, "ms0:", 4) || !strncmp(guest, "fatms0:", 7))) {
         char line[600];
-        snprintf(line, sizeof line, "sceIoOpen(%s, 0x%X)%s", guest, flags, f ? "" : " -> not found");
-        g_ms_log(line);
+        if (!mem) {   /* not for preloaded files: hundreds of lines in one loading step */
+            snprintf(line, sizeof line, "sceIoOpen(%s, 0x%X)%s", guest, flags, f ? "" : " -> not found");
+            g_ms_log(line);
+        }
         g_ms_open_name = guest;
     }
-    if (!f) {
+    if (!(f || mem)) {
 
         *err = (int64_t)(int32_t)ERR_ENOENT;
         if (!keep_on_error) return ERR_ENOENT;
     }
 
     const uint32_t fd = new_fd(f, base, limit, 0);
+    if (mem && (int32_t)fd >= 3 && fd - 3 < MAX_FILES) g_file[fd - 3].mem = mem;
     if (g_redirect_disc_at && (int32_t)fd >= 3 && fd - 3 < MAX_FILES) g_file[fd - 3].disc_at = g_redirect_disc_at;
     if (g_ms_open_name && (int32_t)fd >= 3 && fd - 3 < MAX_FILES) {
         io_file *h = &g_file[fd - 3];
@@ -672,6 +762,7 @@ static void hle_Close(void) {
     h->ms = 0;
     if (h->f) fclose(h->f);
     h->f = NULL;
+    h->mem = NULL;
     h->used = 0;
     psp_ret(0);
 }
@@ -729,10 +820,10 @@ static void watch_read(io_file *h, int64_t a, uint32_t size, uint32_t dst) {
 }
 
 static int64_t do_read(io_file *h, uint32_t dst, uint32_t size) {
-    if (!h->f && !h->iso) return (int64_t)(int32_t)ERR_BADF;
+    if (!h->f && !h->iso && !h->mem) return (int64_t)(int32_t)ERR_BADF;
     if (h->iso && !g_iso) return (int64_t)(int32_t)ERR_BADF;
     if (h->limit >= 0) {
-        int64_t at = h->iso ? h->pos : ftell64(h->f) - h->base;
+        int64_t at = h->iso || h->mem ? h->pos : ftell64(h->f) - h->base;
         int64_t left = h->limit - at;
         if (left <= 0) return 0;
         if ((int64_t)size > left) size = (uint32_t)left;
@@ -746,11 +837,11 @@ static int64_t do_read(io_file *h, uint32_t dst, uint32_t size) {
     const int64_t from = !g_nov ? -1 : h->iso ? h->base + h->pos : h->disc_at ? h->disc_at - 1 + ftell64(h->f) : -1;
     if (g_nwatch) { const int64_t wa = h->iso ? h->base + h->pos : h->disc_at ? h->disc_at - 1 + ftell64(h->f) : -1; if (wa >= 0) watch_read(h, wa, size, dst); }
     if (g_disc_observer) { const int64_t da = h->iso ? h->base + h->pos : h->disc_at ? h->disc_at - 1 + ftell64(h->f) : -1; if (da >= 0) g_disc_observer(da, size); }
-    size_t got = h->iso ? iso_copy(h->base + h->pos, tmp, size) : fread(tmp, 1, size, h->f);
+    size_t got = h->mem ? (memcpy(tmp, h->mem + h->pos, size), (size_t)size) : h->iso ? iso_copy(h->base + h->pos, tmp, size) : fread(tmp, 1, size, h->f);
     g_rd_n++; g_rd_bytes += got; g_rd_ns += psp_sched_now_us() - t0;
     if (got && from >= 0) ov_apply(h, h->iso, from, tmp, got);
     if (h->ms) { h->reads++; h->bytes += got; h->read_us += psp_sched_now_us() - t0; }
-    if (h->iso) h->pos += (int64_t)got;
+    if (h->iso || h->mem) h->pos += (int64_t)got;
     if (got && h->ms && g_read_hook) g_read_hook(h->name, tmp, got);
     if (got && psp_mem_write_block(dst, tmp, (uint32_t)got) != 0) {
 
@@ -818,7 +909,7 @@ static void hle_Lseek(void) {
     if (h && h->ms) h->seeks++;
     uint64_t off = (uint64_t)psp_arg(2) | ((uint64_t)psp_arg(3) << 32);
     uint32_t whence = psp_arg(4);
-    if (h && h->iso) {
+    if (h && (h->iso || h->mem)) {
         int64_t target = whence == 1 ? h->pos + (int64_t)off : whence == 2 ? h->limit + (int64_t)off : (int64_t)off;
         if (target < 0) {
             psp_cpu.r[PSP_REG_V0] = ERR_EINVAL;
@@ -861,6 +952,7 @@ static void hle_Rename(void) {
     char a[512], b[512], ha[1024], hb[1024];
     psp_str(psp_arg(0), a, sizeof a);
     psp_str(psp_arg(1), b, sizeof b);
+    pre_touch(a); pre_touch(b);
     map_path(a, ha, sizeof ha);
     map_path(b, hb, sizeof hb);
     psp_ret(rename(ha, hb) == 0 ? 0 : ERR_ENOENT);
@@ -884,6 +976,9 @@ static void write_datetime(uint32_t at, time_t t) {
     psp_write32(at + 12, 0);
 }
 
+#ifndef _WIN32
+static int put_stat(const struct stat *sp, uint32_t out, const char *disc);
+#endif
 static int fill_stat(const char *host, uint32_t out, const char *disc) {
 #ifdef _WIN32
     struct _stat64 st;
@@ -892,6 +987,11 @@ static int fill_stat(const char *host, uint32_t out, const char *disc) {
 #else
     struct stat st;
     if (stat(host, &st) != 0) return -1;
+    return put_stat(&st, out, disc);
+}
+
+static int put_stat(const struct stat *sp, uint32_t out, const char *disc) {
+    const struct stat st = *sp;
     int is_dir = S_ISDIR(st.st_mode);
 #endif
     for (uint32_t i = 0; i < SCE_IO_STAT_SIZE; i += 4) psp_write32(out + i, 0);
@@ -958,6 +1058,7 @@ static void hle_Getstat(void) {
 static void hle_Mkdir(void) {
     char guest[512], host[1024];
     psp_str(psp_arg(0), guest, sizeof guest);
+    pre_touch(guest);
     map_path(guest, host, sizeof host);
     psp_ret(host_mkdir(host) == 0 ? 0 : ERR_EEXIST);
 }
@@ -965,6 +1066,7 @@ static void hle_Mkdir(void) {
 static void hle_Remove(void) {
     char guest[512], host[1024];
     psp_str(psp_arg(0), guest, sizeof guest);
+    pre_touch(guest);
     map_path(guest, host, sizeof host);
     psp_ret(remove(host) == 0 ? 0 : ERR_ENOENT);
 }
@@ -1058,8 +1160,14 @@ static void hle_Dopen(void) {
         g_dir[i].first = 1;
         g_dir[i].done = 0;
 #else
-        g_dir[i].dir = opendir(host);
-        if (!g_dir[i].dir) { ms_dir_log(guest, " -> not found"); psp_ret(ERR_ENOENT); return; }
+        const char *pr = pre_rel(guest);
+        if (pr && !*pr) {
+            struct stat now;
+            if (stat(g_pre_host, &now) == 0 && now.st_mtime == g_pre_mtime) g_dir[i].pre = 1;
+            else pre_touch(guest);   /* files were added or taken away */
+        }
+        if (!g_dir[i].pre) g_dir[i].dir = opendir(host);
+        if (!g_dir[i].pre && !g_dir[i].dir) { ms_dir_log(guest, " -> not found"); psp_ret(ERR_ENOENT); return; }
 #endif
         snprintf(g_dir[i].path, sizeof g_dir[i].path, "%s", host);
         const char *rel = disc_rel(guest);
@@ -1125,15 +1233,27 @@ static void hle_Dread(void) {
         return;
     }
 #else
-    struct dirent *de = readdir(g_dir[id].dir);
-    if (!de) { psp_ret(0); return; }
-    name = de->d_name;
+    const pre_entry *pe = NULL;
+    if (g_dir[id].pre) {
+        if (g_dir[id].cursor >= g_pre_n) { psp_ret(0); return; }
+        pe = &g_pre[g_dir[id].cursor++];
+        name = pe->name;
+    } else {
+        struct dirent *de = readdir(g_dir[id].dir);
+        if (!de) { psp_ret(0); return; }
+        name = de->d_name;
+    }
 #endif
 
     char host[1300], disc[700];
     snprintf(host, sizeof host, "%s/%s", g_dir[id].path, name);
     snprintf(disc, sizeof disc, "%s%s%s", g_dir[id].disc, g_dir[id].disc[0] ? "/" : "", name);
-    if (fill_stat(host, dirent, g_dir[id].is_disc ? disc : NULL) != 0)
+#ifndef _WIN32
+    const int bad = pe ? !pe->have_st || put_stat(&pe->st, dirent, NULL) != 0 : fill_stat(host, dirent, g_dir[id].is_disc ? disc : NULL) != 0;
+#else
+    const int bad = fill_stat(host, dirent, g_dir[id].is_disc ? disc : NULL) != 0;
+#endif
+    if (bad)
         for (uint32_t i = 0; i < SCE_IO_STAT_SIZE; i += 4) psp_write32(dirent + i, 0);
     uint32_t at = dirent + SCE_IO_STAT_SIZE;
     size_t n = strlen(name);
@@ -1160,6 +1280,21 @@ static void hle_Dclose(void) {
 #endif
     g_dir[id].used = 0;
     psp_ret(0);
+}
+
+/* keeps a folder's files in memory (see pre_thread); call once, after the roots are set */
+void psp_io_preload_dir(const char *guest) {
+#ifndef _WIN32
+    static int once;
+    if (once) return;
+    once = 1;
+    snprintf(g_pre_guest, sizeof g_pre_guest, "%s", guest);
+    map_path(guest, g_pre_host, sizeof g_pre_host);
+    pthread_t t;
+    if (pthread_create(&t, NULL, pre_thread, NULL) == 0) pthread_detach(t);
+#else
+    (void)guest;
+#endif
 }
 
 void psp_io_register(void) {

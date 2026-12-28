@@ -190,6 +190,9 @@ void psp_io_set_ms_log(void (*fn)(const char *line));
 /* Sees (and may change) what a read from the memory stick returns, before the game gets it. */
 void psp_io_set_read_hook(void (*fn)(const char *name, uint8_t *data, size_t len));
 void psp_io_set_disc_observer(void (*fn)(int64_t at, size_t len));
+/* Reads a folder of small files (downloaded content) into memory on a thread; opens and listings of it then never wait
+   for storage. Call once, after the roots are set. */
+void psp_io_preload_dir(const char *guest);
 void psp_io_read_totals(uint64_t *reads, uint64_t *bytes, uint64_t *us);
 /* Read overlays: data that replaces the disc image at [at, at + len) (not copied: keep it). It applies to one read
    at a time, once armed: the next read that starts in at's sector, and the reads that carry straight on from it. */
