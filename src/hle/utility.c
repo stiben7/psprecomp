@@ -39,6 +39,8 @@ enum { ST_NONE = 0, ST_INIT = 1, ST_RUNNING = 2, ST_FINISHED = 3, ST_SHUTDOWN = 
 
 static const psp_savedata_crypto *g_crypto;
 void psp_savedata_set_crypto(const psp_savedata_crypto *c) { g_crypto = c; }
+static int g_write_plain;
+void psp_savedata_set_write_plain(int on) { g_write_plain = on; }
 
 static int      g_status;
 static uint32_t g_param;
@@ -129,6 +131,9 @@ static int crypt_mode_for(uint32_t p) {
     return has_key(p) ? 3 : 1;
 }
 
+static int g_unreadable;   /* a save was there but could not be decrypted */
+int psp_savedata_unreadable(void) { return g_unreadable; }
+
 static int file_mode_of(uint8_t flags) {
     return flags == 0 ? 0 : flags == 0x21 ? 3 : flags == 0x41 ? 5 : 1;
 }
@@ -145,8 +150,18 @@ static void dump_key(uint32_t p) {
     done = 1;
 }
 
+/* Wrong keys turn a save into noise, where every byte value is about as common as any other.
+   Counts the most common value: about 1 byte in 256 in noise, far more in a real save (zeros). */
+static int looks_like_noise(const uint8_t *d, uint32_t n) {
+    uint32_t count[256] = { 0 }, top = 0;
+    if (n < 4096) return 0;
+    for (uint32_t i = 0; i < n; i++) if (++count[d[i]] > top) top = count[d[i]];
+    return top < n / 64;
+}
+
 static int read_save(uint32_t p, int quiet, uint8_t **out, uint32_t *out_len) {
     char dir[64], file[14], guest[96], host[1024];
+    g_unreadable = 0;
     savedir(p, dir, sizeof dir);
     psp_str(p + SD_FILENAME, file, sizeof file);
     snprintf(guest, sizeof guest, "%s/%s", dir, file);
@@ -192,12 +207,14 @@ static int read_save(uint32_t p, int quiet, uint8_t **out, uint32_t *out_len) {
         if (rc && have_hash) {
             used = file_mode;
             rc = g_crypto->decrypt(file_mode, fdata, flen, keyed ? key : NULL, NULL, &plain, &plen);
-            if (!rc && !quiet) fprintf(stderr, "psprecomp: savedata %s: hash mismatch (loaded anyway)\n", guest);
+            if (!rc && looks_like_noise(plain, plen)) rc = -1;   /* the keys do not fit: the game must not take this for a save */
+            else if (!rc && !quiet) fprintf(stderr, "psprecomp: savedata %s: hash mismatch (loaded anyway)\n", guest);
         }
     }
     free(fdata);
     if (rc) {
         free(plain);
+        g_unreadable = 1;
 
         if (!quiet)
             fprintf(stderr, "psprecomp: savedata %s/%s is encrypted (mode %d) and cannot be read here (%s): "
@@ -331,7 +348,7 @@ static uint32_t do_save(uint32_t p) {
     psp_io_host_path(guest, host, sizeof host);
 
     const uint32_t dbuf = psp_read32(p + SD_DATABUF), dsize = psp_read32(p + SD_DATASIZE);
-    int mode = g_crypto ? crypt_mode_for(p) : 0;
+    int mode = g_crypto && !g_write_plain ? crypt_mode_for(p) : 0;
     uint8_t hash[16] = { 0 };
     uint8_t *enc = NULL;
     uint32_t elen = 0;

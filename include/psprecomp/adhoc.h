@@ -40,7 +40,7 @@ typedef struct {
 
 void psp_adhoc_set_link(const psp_adhoc_link *link);
 
-void psp_adhoc_set_late_member(void (*fn)(const uint8_t mac[6], int joined, const uint8_t *join, uint32_t joinlen));
+void psp_adhoc_set_late_member(void (*fn)(const uint8_t mac[6], int slot, const uint8_t *join, uint32_t joinlen));
 
 void psp_adhoc_set_join_gate(int (*gate)(const uint8_t host[6]));
 

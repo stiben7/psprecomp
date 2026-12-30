@@ -240,6 +240,19 @@ static void ctl_term(void);
 #define LINGER_US 300000000ull
 static uint64_t g_end_at;
 static void keep_link(void) { g_end_at = 0; }
+/* Set when the game ends its ad hoc session (sceNetAdhocctlTerm): the player left Multi Mode.
+   Going on to a mission only disconnects (no term), so the link must stay for that. But when the
+   game starts Multi Mode again after a term, the old link (old address, old port) is ended, so
+   the player is asked for the address and port again. */
+static int g_termed;
+static void fresh_entry(const char *what) {
+    const int had = g_termed;
+    g_termed = 0;
+    if (!had || !g_link || g_link->state() == PSP_ADHOC_LINK_IDLE) return;
+    adlog("%s after the game ended ad hoc: the old link ends (the address and port are asked again)", what);
+    g_end_at = 0;
+    g_link->end();
+}
 
 #define PEER_INFO 152
 static void put_peer(uint32_t a, uint32_t next, const psp_adhoc_peer *p) {
@@ -296,6 +309,7 @@ static int g_ds_state;
 
 static void ds_init_start(void) {
     g_ds_block = psp_arg(0);
+    fresh_entry("connect");
     g_ds_state = DS_RUNNING;
     if (g_link) {
         if (g_link->state() == PSP_ADHOC_LINK_IDLE || g_link->state() == PSP_ADHOC_LINK_FAILED) g_link->begin(PSP_ADHOC_ROLE_ASK);
@@ -335,7 +349,7 @@ static void leave(const char *what) {
     psp_ret(0);
 }
 static void ctl_disconnect(void) { leave("disconnect"); }
-static void ctl_term(void) { leave("term"); }
+static void ctl_term(void) { leave("term"); g_termed = 1; }
 
 enum { NC_NONE = 0, NC_INIT, NC_VISIBLE, NC_QUIT, NC_FINISHED };
 #define NC_ACTION 0x30
@@ -357,6 +371,8 @@ static void nc_init_start(void) {
     g_nc_param = psp_arg(0);
     const uint32_t action = g_nc_param ? psp_read32(g_nc_param + NC_ACTION) : 0;
     g_nc_adhoc = action == NC_CONNECT_ADHOC || action == NC_PARTY_HOST || action == NC_PARTY_JOIN;
+    if (action == NC_CONNECT_ADHOC) fresh_entry("Multi Mode starts again");
+    else if (g_nc_adhoc) g_termed = 0;
     g_nc_state = NC_INIT;
     g_nc_updates = 0;
     if (g_nc_adhoc) keep_link();
@@ -675,8 +691,8 @@ static struct {
 } g_room;
 #define LATE_PARTY_US 500000u
 #define LATE_START_US 4000000u
-static void (*g_late_member)(const uint8_t mac[6], int joined, const uint8_t *join, uint32_t joinlen);
-void psp_adhoc_set_late_member(void (*fn)(const uint8_t mac[6], int joined, const uint8_t *join, uint32_t joinlen)) { g_late_member = fn; }
+static void (*g_late_member)(const uint8_t mac[6], int slot, const uint8_t *join, uint32_t joinlen);
+void psp_adhoc_set_late_member(void (*fn)(const uint8_t mac[6], int slot, const uint8_t *join, uint32_t joinlen)) { g_late_member = fn; }
 
 #define PARTY_DATA 728
 #define PARTY_ENTRY 180
@@ -688,20 +704,25 @@ static int on_link(const uint8_t mac[6]) {
     return 0;
 }
 
-static void party_rebuild(uint8_t *d, const uint8_t late[6], const uint8_t *join, uint32_t joinlen) {
-    uint8_t out[PARTY_DATA];
-    memcpy(out, d, 8);
-    memset(out + 8, 0, PARTY_DATA - 8);
-    uint32_t count = d[4] | d[5] << 8 | d[6] << 16 | (uint32_t)d[7] << 24, n = 0;
-    if (count > PARTY_MAX) count = PARTY_MAX;
-    for (uint32_t i = 0; i < count; i++) {
-        const uint8_t *e = d + 8 + i * PARTY_ENTRY;
-        if (i > 0 && (!on_link(e + 2) || !memcmp(e + 2, late, 6))) continue;
-        memcpy(out + 8 + n++ * PARTY_ENTRY, e, PARTY_ENTRY);
-    }
-    if (joinlen == PARTY_ENTRY && n < PARTY_MAX) memcpy(out + 8 + n++ * PARTY_ENTRY, join, PARTY_ENTRY);
-    out[4] = (uint8_t)n; out[5] = out[6] = out[7] = 0;
-    memcpy(d, out, PARTY_DATA);
+/* Puts a late player into a copy of the party (8 bytes, then an entry each) and returns the slot. The game holds each
+   player's connection by slot, so nobody who is here moves: the new player takes their own old entry, else that of
+   someone who left, else the next free one. The front end's own copy goes by the same rule (host/party_slots.h). */
+static int party_rebuild(uint8_t *d, const uint8_t late[6], const uint8_t *join, uint32_t joinlen) {
+    uint32_t n = d[4] | d[5] << 8 | d[6] << 16 | (uint32_t)d[7] << 24, slot = 0;
+    uint8_t *const e = d + 8;
+    if (n > PARTY_MAX) n = PARTY_MAX;
+    if (!n) n = 1;
+    #define GONE(i) (!on_link(e + (i) * PARTY_ENTRY + 2) || !memcmp(e + (i) * PARTY_ENTRY + 2, late, 6))
+    while (n > 1 && GONE(n - 1)) n--;
+    for (uint32_t i = 1; i < n && !slot; i++) if (!memcmp(e + i * PARTY_ENTRY + 2, late, 6)) slot = i;
+    for (uint32_t i = 1; i < n && !slot; i++) if (GONE(i)) slot = i;
+    #undef GONE
+    if (!slot && n < PARTY_MAX) slot = n;
+    if (slot && joinlen == PARTY_ENTRY) memcpy(e + slot * PARTY_ENTRY, join, PARTY_ENTRY);
+    if (slot + 1 > n) n = slot + 1;
+    memset(e + n * PARTY_ENTRY, 0, (PARTY_MAX - n) * PARTY_ENTRY);
+    d[4] = (uint8_t)n; d[5] = d[6] = d[7] = 0;
+    return (int)slot;
 }
 
 static void room_record(int kind, const uint8_t *d, uint32_t len) {
@@ -769,13 +790,15 @@ static void room_late_join(const uint8_t from[6], const uint8_t *join, uint32_t 
     adlog("room: %02X:%02X joins late (%d message(s) replayed)", MACTAG(from), g_room.nmsg);
     if (!g_room.nmsg || g_room.msg[0].kind != M_ACCEPT)
         send_msg(from, M_ACCEPT, g_room.port, 0, NULL, 0);
+    int slot = 0;
     for (int i = 0; i < g_room.nmsg; i++)
-        if (g_room.msg[i].kind == M_DATA && g_room.msg[i].len == PARTY_DATA) party_rebuild(g_room.msg[i].d, from, join, joinlen);
+        if (g_room.msg[i].kind == M_DATA && g_room.msg[i].len == PARTY_DATA) slot = party_rebuild(g_room.msg[i].d, from, join, joinlen);
     memcpy(g_room.late, from, 6);
     g_room.next = 0;
     g_room.next_at = 0;
     g_room.members++;
-    if (g_late_member) g_late_member(from, 1, join, joinlen);
+    adlog("room: %02X:%02X gets slot %d", MACTAG(from), slot);
+    if (g_late_member && slot) g_late_member(from, slot, join, joinlen);
 }
 
 static void room_pace(void) {
@@ -1127,6 +1150,7 @@ void psp_adhoc_reset(void) {
     g_nc_state = NC_NONE;
     g_nc_adhoc = 0;
     g_end_at = 0;
+    g_termed = 0;
     memset(&g_room, 0, sizeof g_room);
     loop_clear();
     g_scratch = 0;

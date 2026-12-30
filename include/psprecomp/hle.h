@@ -115,6 +115,13 @@ void psp_sas_set_gain(float gain);
 
 enum { PSP_SAS_EFFECT, PSP_SAS_VOICE, PSP_SAS_KINDS };
 void psp_sas_set_duck(int kind, float gain);
+/* Music that the game plays from notes: `begin` says before each block where that song's instruments are in memory
+   (0: no such song); their voices are then mixed apart and handed to `mix`, which adds what it wants to l and r. */
+void psp_sas_set_song(int (*begin)(uint32_t *addr, uint32_t *size), void (*mix)(int32_t *l, int32_t *r, const int32_t *notes_l, const int32_t *notes_r, uint32_t samples));
+/* Another recording of the same sound for a voice: `find` is asked when a voice starts (NULL: play the game's).
+   Sample i of the game's sound is at lag + i * ratio; `guest` is the length of the game's sound. */
+typedef struct { const int16_t *pcm; uint32_t samples, guest; float lag, ratio, gain; } psp_sas_alt;
+void psp_sas_set_alt(const psp_sas_alt *(*find)(uint32_t vag_addr, uint32_t vag_size));
 void psp_sas_set_classifier(int (*kind_of)(uint32_t vag_addr, uint32_t vag_size));
 
 void psp_io_init(void);
@@ -210,6 +217,8 @@ typedef struct {
     int (*sfo_hash)(uint8_t *sfo, uint32_t sfo_size, uint32_t params_off, int mode);
 } psp_savedata_crypto;
 void psp_savedata_set_crypto(const psp_savedata_crypto *c);
+void psp_savedata_set_write_plain(int on);   /* 1: encrypted saves are read, but every save is written unencrypted */
+int psp_savedata_unreadable(void);   /* 1: the last save looked at is there but could not be decrypted */
 
 const psp_savedata_crypto *psp_savedata_chnnlsv(void);
 

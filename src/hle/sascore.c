@@ -2,6 +2,7 @@
 
 #include "psprecomp/hle.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,10 @@ typedef struct {
     int      ended;
     int      paused;
     int      kind;
+
+    const psp_sas_alt *alt;
+    double   alt_last, alt_old;   /* place in alt; the one before a loop jump, faded out */
+    int      alt_fade, looped;
 } sas_voice;
 
 static sas_voice g_voice[SAS_VOICES];
@@ -105,6 +110,7 @@ static int decode_block(sas_voice *v) {
     if (filter > 4) filter = 0;
 
     if (flags == 7) return 0;
+    if (flags & 2) v->looped = 1;
     if (flags == 6) v->loop_start = v->pos;
     else if (flags == 3 && v->loop) v->loop_next = 1;
 
@@ -199,15 +205,80 @@ static int duck_gains(int32_t gain[PSP_SAS_KINDS][SAS_MAX_GRAIN], uint32_t sampl
     return any;
 }
 
-static void render(int32_t *mix_l, int32_t *mix_r, uint32_t samples) {
-    memset(mix_l, 0, samples * sizeof *mix_l);
-    memset(mix_r, 0, samples * sizeof *mix_r);
+static int (*g_song_begin)(uint32_t *, uint32_t *);
+static void (*g_song_mix)(int32_t *, int32_t *, const int32_t *, const int32_t *, uint32_t);
+void psp_sas_set_song(int (*begin)(uint32_t *, uint32_t *), void (*mix)(int32_t *, int32_t *, const int32_t *, const int32_t *, uint32_t)) {
+    g_song_mix = mix; g_song_begin = mix ? begin : NULL;
+}
+static int32_t g_notes_l[SAS_MAX_GRAIN], g_notes_r[SAS_MAX_GRAIN];
+
+/* ---- another recording for a voice */
+#define ALT_TAPS   16
+#define ALT_PHASES 256
+#define ALT_KINDS  5          /* one filter per speed: 1, 1.25, 1.6, 2, 2.5 and up, against folding */
+#define ALT_FADE   64
+#define ALT_END    40         /* guest samples at the end that fade out, PSU's sound can go on longer */
+static const psp_sas_alt *(*g_alt_find)(uint32_t, uint32_t);
+static float g_alt_fir[ALT_KINDS][ALT_PHASES + 1][ALT_TAPS];
+
+void psp_sas_set_alt(const psp_sas_alt *(*find)(uint32_t, uint32_t)) {
+    static const double SPEED[ALT_KINDS] = { 1.0, 1.25, 1.6, 2.0, 2.5 };
+    for (int k = 0; k < ALT_KINDS; k++)
+        for (int p = 0; p <= ALT_PHASES; p++) {
+            double sum = 0.0, h[ALT_TAPS];
+            for (int t = 0; t < ALT_TAPS; t++) {
+                const double x = t - (ALT_TAPS / 2 - 1) - (double)p / ALT_PHASES, c = (k ? 0.92 : 0.97) / SPEED[k];
+                const double w = 0.42 + 0.5 * cos(3.14159265358979 * x / (ALT_TAPS / 2)) + 0.08 * cos(2 * 3.14159265358979 * x / (ALT_TAPS / 2));
+                h[t] = (fabs(x) < 1e-9 ? c : sin(3.14159265358979 * c * x) / (3.14159265358979 * x)) * (fabs(x) >= ALT_TAPS / 2 ? 0.0 : w);
+                sum += h[t];
+            }
+            for (int t = 0; t < ALT_TAPS; t++) g_alt_fir[k][p][t] = (float)(h[t] / sum);
+        }
+    g_alt_find = find;
+}
+
+static float alt_at(const psp_sas_alt *a, double at, int kind) {
+    const double fl = floor(at);
+    const int64_t i0 = (int64_t)fl - (ALT_TAPS / 2 - 1);
+    if (i0 + ALT_TAPS <= 0 || i0 >= (int64_t)a->samples) return 0.0f;
+    const float *h = g_alt_fir[kind][(int)((at - fl) * ALT_PHASES + 0.5)];
+    float s = 0.0f;
+    if (i0 >= 0 && i0 + ALT_TAPS <= (int64_t)a->samples) { const int16_t *x = a->pcm + i0; for (int t = 0; t < ALT_TAPS; t++) s += h[t] * x[t]; }
+    else for (int t = 0; t < ALT_TAPS; t++) if (i0 + t >= 0 && i0 + t < (int64_t)a->samples) s += h[t] * a->pcm[i0 + t];
+    return s;
+}
+
+static int32_t alt_sample(sas_voice *v) {
+    const psp_sas_alt *a = v->alt;
+    const double guest = (double)((int64_t)(v->pos / 16) * 28 - 28 + v->sample_idx) + v->frac * (1.0 / 4096.0);
+    const double at = a->lag + guest * a->ratio, step = v->pitch * a->ratio * (1.0 / 4096.0);
+    const int kind = step < 1.1 ? 0 : step < 1.4 ? 1 : step < 1.8 ? 2 : step < 2.25 ? 3 : 4;
+    if (at < v->alt_last - 0.5) { v->alt_old = v->alt_last; v->alt_fade = ALT_FADE; }
+    v->alt_last = at;
+    float s = alt_at(a, at, kind);
+    if (v->alt_fade > 0) {
+        const float o = (float)v->alt_fade-- / (float)(ALT_FADE + 1);
+        v->alt_old += step;
+        s += (alt_at(a, v->alt_old, kind) - s) * o;
+    }
+    const double left = (double)a->guest - guest;
+    if (left < ALT_END && !(v->loop && v->looped)) s *= left > 0.0 ? (float)(left / ALT_END) : 0.0f;
+    s *= a->gain;
+    return (int32_t)(s < -98304.0f ? -98304.0f : s > 98304.0f ? 98304.0f : s);
+}
+
+static void render(int32_t *all_l, int32_t *all_r, uint32_t samples, uint32_t song, uint32_t song_size) {
+    memset(all_l, 0, samples * sizeof *all_l);
+    memset(all_r, 0, samples * sizeof *all_r);
+    if (song_size) { memset(g_notes_l, 0, samples * sizeof *g_notes_l); memset(g_notes_r, 0, samples * sizeof *g_notes_r); }
     static int32_t gain[PSP_SAS_KINDS][SAS_MAX_GRAIN];
     const int ducking = duck_gains(gain, samples);
 
     for (uint32_t vi = 0; vi < g_max_voices; vi++) {
         sas_voice *v = &g_voice[vi];
         if (!v->playing || v->paused || !v->vag_addr) continue;
+        const int note = v->vag_addr - song < song_size;
+        int32_t *mix_l = note ? g_notes_l : all_l, *mix_r = note ? g_notes_r : all_r;
         const int32_t *dg = gain[v->kind >= 0 && v->kind < PSP_SAS_KINDS ? v->kind : PSP_SAS_EFFECT];
 
         for (uint32_t i = 0; i < samples; i++) {
@@ -216,7 +287,7 @@ static void render(int32_t *mix_l, int32_t *mix_r, uint32_t samples) {
                 if (!decode_block(v)) { if (sas_trace()) fprintf(stderr, "sas: voice %u ended at data offset %u/%u\n", vi, v->pos, v->vag_size); v->playing = 0; v->ended = 1; break; }
             }
 
-            int32_t s = v->decoded[v->sample_idx];
+            int32_t s = v->alt ? alt_sample(v) : v->decoded[v->sample_idx];
             int32_t env = step_envelope(v);
 
             s = (s * (env >> 18)) >> 12;
@@ -273,6 +344,7 @@ static void hle_SetVoice(void) {
     v->sample_idx = 0;
     v->hist1 = v->hist2 = 0;
     v->decoded_valid = 0;
+    v->alt = NULL;
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
@@ -382,6 +454,8 @@ static void hle_SetKeyOn(void) {
     v->decoded_valid = 0;
     v->env = 0;
     v->env_state = ENV_ATTACK;
+    v->alt = g_alt_find ? g_alt_find(v->vag_addr, v->vag_size) : NULL;
+    v->alt_last = -1e9; v->alt_fade = 0; v->looped = 0;
     if (!v->attack_rate) v->attack_rate = 0x40000000 / 64;
     if (sas_trace()) fprintf(stderr, "sas: voice %u key on (pitch 0x%X vol %d/%d)\n",
                              psp_arg(1), v->pitch, v->vol_l, v->vol_r);
@@ -441,12 +515,15 @@ void psp_sas_set_gain(float g) {
 static void mix_to_guest(uint32_t out_addr, int add) {
     int32_t l[SAS_MAX_GRAIN], r[SAS_MAX_GRAIN];
     uint32_t n = g_grain;
-    render(l, r, n);
+    uint32_t song = 0, song_size = 0;
+    const int has_song = g_song_begin && g_song_begin(&song, &song_size) && song_size;
+    render(l, r, n, song, has_song ? song_size : 0);
     if (g_gain_q16 != 65536)
         for (uint32_t i = 0; i < n; i++) {
             l[i] = (int32_t)(((int64_t)l[i] * g_gain_q16) >> 16);
             r[i] = (int32_t)(((int64_t)r[i] * g_gain_q16) >> 16);
         }
+    if (has_song) g_song_mix(l, r, g_notes_l, g_notes_r, n);
 
     for (uint32_t i = 0; i < n; i++) {
         int32_t sl = clamp16(l[i]), sr = clamp16(r[i]);
