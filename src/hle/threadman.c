@@ -324,11 +324,21 @@ uint64_t psp_sched_idle_us(void) { return g_idle_us; }
 
 #define VBLANK_US 16683u
 static uint32_t g_vblank_us = VBLANK_US;
+static int g_vblank_mult = 1;
 
 void psp_sched_set_vblank_rate(int mult) {
-    g_vblank_us = mult >= 2 && mult <= 4 ? VBLANK_US / (uint32_t)mult : VBLANK_US;
+    g_vblank_mult = mult >= 2 && mult <= 4 ? mult : 1;
+    g_vblank_us = VBLANK_US / (uint32_t)g_vblank_mult;
 }
-int psp_sched_vblank_rate(void) { return (int)(VBLANK_US / g_vblank_us); }
+int psp_sched_vblank_rate(void) { return g_vblank_mult; }
+uint32_t psp_sched_vblank_us(void) { return g_vblank_us; }
+
+static volatile uint64_t g_refresh_ns, g_refresh_at;
+static volatile int g_refresh_phase = 1000;
+static uint32_t g_vblank_frac;   /* ns left over from whole microseconds */
+void psp_sched_set_refresh(uint64_t period_ns, uint64_t at_ns) { g_refresh_at = at_ns; g_refresh_ns = period_ns; }
+void psp_sched_refresh_phase(int us) { g_refresh_phase = us; }
+static void vblank_next(void);
 
 static int      g_vblank_hold;
 static uint64_t g_vblank_gap;
@@ -678,12 +688,30 @@ void psp_sched_set_hle_vblank(void (*fn)(void)) { g_hle_vblank = fn; }
 
 static int interrupts_enabled(void);
 
+/* the next tick: a fixed time on, or, on a screen of nearly the same rate, a whole number of refreshes on and
+   drawn gently to the same moment of a refresh, so that every refresh gets exactly one picture */
+static void vblank_next(void) {
+    const uint32_t want = VBLANK_US / (uint32_t)g_vblank_mult;
+    const uint64_t p = g_refresh_ns, at = g_refresh_at;
+    const uint64_t n = p ? ((uint64_t)want * 1000u + p / 2) / p : 0, len = n * p;
+    if (!n || len < (uint64_t)want * 950u || len > (uint64_t)want * 1050u) { g_vblank_us = want; g_next_vblank += want; return; }
+    const uint64_t ns = len + g_vblank_frac;
+    g_vblank_us = (uint32_t)(len / 1000u);
+    g_vblank_frac = (uint32_t)(ns % 1000u);
+    g_next_vblank += ns / 1000u;
+    int64_t e = ((int64_t)(g_next_vblank + g_time_base) * 1000 - (int64_t)at - (int64_t)g_refresh_phase * 1000) % (int64_t)p;
+    if (e > (int64_t)p / 2) e -= (int64_t)p;
+    if (e < -(int64_t)p / 2) e += (int64_t)p;
+    e /= 8000;   /* an eighth of the way, in us */
+    g_next_vblank -= (uint64_t)(e > 300 ? 300 : e < -300 ? -300 : e);
+}
+
 static void process_events(uint64_t now) {
     if (g_in_interrupt) return;
 
     while (now >= g_next_vblank && !vblank_held(now)) {
         g_vblank_count++;
-        g_next_vblank += g_vblank_us;
+        vblank_next();
         for (int i = 0; i < g_thread_hi; i++) {
             psp_thread *t = &g_thread[i];
             if (t->used && t->state == TH_WAITING && t->wait == W_VBLANK) wake(t, 0);

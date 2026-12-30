@@ -636,9 +636,10 @@ static void hle_AvcDecodeYCbCr(void) {
                 if (d > 8000) slow++;
                 if (gap > 40000) late++;
                 if (n % 150 == 0) {
-                    mlog("video pace: 150 pictures: decode avg %.1f ms, worst %.1f ms, %llu over 8 ms; %llu calls gave no picture; calls up to %.1f ms apart, %llu over 40 ms",
+                    mlog("video pace: 150 pictures: decode avg %.1f ms, worst %.1f ms, %llu over 8 ms; %llu calls gave no picture; calls up to %.1f ms apart, %llu over 40 ms; picture at %.2f s, sound at %.2f s",
                          (double)sum_us / 150000.0, (double)max_us / 1000.0, (unsigned long long)slow, (unsigned long long)none,
-                         (double)gap_max / 1000.0, (unsigned long long)late);
+                         (double)gap_max / 1000.0, (unsigned long long)late,
+                         (double)m->cur_video.pts / 90000.0, (double)m->cur_audio.pts / 90000.0);
                     none = slow = sum_us = max_us = gap_max = late = 0;
                 }
             }

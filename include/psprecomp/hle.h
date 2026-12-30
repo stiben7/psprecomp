@@ -270,6 +270,11 @@ uint64_t psp_gpu_host_us(void);
 uint64_t psp_sched_vblank_count(void);
 
 void psp_sched_set_vblank_rate(int mult);
+/* The screen's real refresh, from any thread: its period in ns (0: unknown) and the time of one refresh (monotonic clock, ns).
+   When a whole number of refreshes comes within 5% of the game's tick, the tick follows the screen. */
+void psp_sched_set_refresh(uint64_t period_ns, uint64_t at_ns);
+void psp_sched_refresh_phase(int us);   /* the tick comes this long after a refresh */
+uint32_t psp_sched_vblank_us(void);     /* the tick's length now */
 
 void psp_sched_hold_vblank(int hold, uint32_t gap_us);
 int  psp_sched_vblank_rate(void);
