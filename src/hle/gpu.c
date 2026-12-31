@@ -1281,12 +1281,17 @@ static void tl_set(float *u, int row, float x, float y, float z, float w) {
     u[4 * row] = x; u[4 * row + 1] = y; u[4 * row + 2] = z; u[4 * row + 3] = w;
 }
 
-static int tl_draw(uint32_t type, uint32_t n, uint32_t vaddr, uint32_t iaddr, uint32_t vt, const layout *L) {
+static int (*g_mesh_hook)(uint32_t count, uint32_t vt, const uint8_t *data, uint32_t bytes, psp_gpu_mesh *out);
+void psp_gpu_set_mesh_hook(int (*fn)(uint32_t count, uint32_t vt, const uint8_t *data, uint32_t bytes, psp_gpu_mesh *out)) { g_mesh_hook = fn; }
+#define MESH_VT ((3u << 0) | (7u << 2) | (3u << 7))   /* float uv, 8888 colour, float place */
+
+static int tl_draw(uint32_t type, uint32_t n, uint32_t vaddr, uint32_t iaddr, uint32_t vt, const layout *L, const psp_gpu_mesh *mesh) {
     const int itype = (int)VT_INDEX(vt);
     uint32_t lo = 0xFFFFFFFFu, hi = 0;
     const uint8_t *ip = itype ? mem(iaddr, n << (itype - 1)) : NULL;
     if (itype && !ip) return 0;
-    for (uint32_t i = 0; i < n; i++) {
+    if (mesh) { lo = 0; hi = mesh->nv - 1; }
+    else for (uint32_t i = 0; i < n; i++) {
         uint32_t idx = i;
         if (itype == 1) idx = ip[i];
         else if (itype == 2) { uint16_t h; memcpy(&h, ip + 2 * i, 2); idx = h; }
@@ -1297,15 +1302,16 @@ static int tl_draw(uint32_t type, uint32_t n, uint32_t vaddr, uint32_t iaddr, ui
     }
     if (n < 3) return 1;
     const uint32_t nv = hi - lo + 1;
-    if (nv > 4 * n + 256) return 0;
+    if (!mesh && nv > 4 * n + 256) return 0;
     uint32_t stride = (uint32_t)L->stride;
     const uint32_t a0 = vaddr + lo * stride, base = a0 & ~3u;
     uint32_t mis = a0 - base;
     uint32_t bytes = (mis + nv * stride + 3) & ~3u;
-    const uint8_t *vp = mem(base, bytes);
+    if (mesh) { mis = 0; bytes = nv * stride; }
+    const uint8_t *vp = mesh ? mesh->v : mem(base, bytes);
     if (!vp) return 0;
     int p_off = L->p_off, host_block = 0;
-    if (g_npo && ((vt >> 7) & 3u) == 2u) {
+    if (!mesh && g_npo && ((vt >> 7) & 3u) == 2u) {
         pos_over *o = po_find(a0, nv * stride);
         if (o && o->stride == stride && !((a0 - o->addr) % stride)) {
             const uint32_t po = ((uint32_t)L->p_off + 3u) & ~3u, ns = po + 12u, n_all = (o->end - o->addr) / stride;
@@ -1332,7 +1338,8 @@ static int tl_draw(uint32_t type, uint32_t n, uint32_t vaddr, uint32_t iaddr, ui
 
     int k = 0;
 #define TL_TRI(a, b, c) do { g_tlidx[k++] = g_tlel[a] - lo; g_tlidx[k++] = g_tlel[b] - lo; g_tlidx[k++] = g_tlel[c] - lo; } while (0)
-    if (type == 3)      for (uint32_t i = 0; i + 2 < n; i += 3) TL_TRI(i, i + 1, i + 2);
+    if (mesh)           for (; k < (int)mesh->nidx; k++) g_tlidx[k] = mesh->idx[k];
+    else if (type == 3) for (uint32_t i = 0; i + 2 < n; i += 3) TL_TRI(i, i + 1, i + 2);
     else if (type == 4) for (uint32_t i = 0; i + 2 < n; i++) { if (i & 1) TL_TRI(i + 1, i, i + 2); else TL_TRI(i, i + 1, i + 2); }
     else                for (uint32_t i = 1; i + 1 < n; i++) TL_TRI(0, i, i + 1);
 #undef TL_TRI
@@ -1424,8 +1431,19 @@ void psp_gpu_prim(uint32_t type, uint32_t count, uint32_t vaddr, uint32_t iaddr)
     if (g_null_backend()) return;
     setup_draw();
     if (g_hw && !g_ref && g_hw->draw_tl && g_gpu_tl && !g_through && !g_clear && type >= 3 && type <= 5 &&
-        VT_MORPH(vt) == 1 && (R[0x50] & 1) && !g_dump_req && tl_draw(type, count, vaddr, iaddr, vt, &L))
-        return;
+        VT_MORPH(vt) == 1 && (R[0x50] & 1) && !g_dump_req) {
+        if (g_mesh_hook && type == 4 && !(vt & ~0x19Fu)) {   /* plain scenery only: no bones, normals or indices */
+            psp_gpu_mesh m;
+            const uint32_t bytes = count * (uint32_t)L.stride;
+            const uint8_t *d = mem(vaddr, bytes);
+            if (d && g_mesh_hook(count, vt, d, bytes, &m)) {
+                layout ML;
+                make_layout(MESH_VT, &ML);
+                if (tl_draw(type, count, vaddr, iaddr, MESH_VT, &ML, &m)) return;
+            }
+        }
+        if (tl_draw(type, count, vaddr, iaddr, vt, &L, NULL)) return;
+    }
 
     pvtx *buf = g_vbuf;
     const int morph_stride = L.stride * (int)VT_MORPH(vt);

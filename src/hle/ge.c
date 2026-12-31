@@ -69,6 +69,7 @@ typedef struct {
     uint32_t list;
     volatile uint32_t stall;
     int      cbid;
+    unsigned job;      /* threaded: the job that may run it; not before */
     uint32_t stack[GE_STACK];
     int      sp;
     int      used;
@@ -577,13 +578,16 @@ static ge_queue *find_queue(uint32_t id) {
     return NULL;
 }
 
-static void run_queues(void) {
+/* up to: no list handed over after this job. Taking a later one early would draw over a picture whose present still waits
+   in between: the newer picture came up first, then the older one, then the newer again. */
+static void run_queues(unsigned upto) {
     for (;;) {
         LOCK();
         ge_queue *q = NULL;
         for (int i = 0; i < MAX_QUEUES; i++) {
             ge_queue *c = &g_queue[i];
             if (!c->used || c->done || (c->stall && c->list == c->stall)) continue;
+            if ((int)(c->job - upto) > 0) continue;
             if (!q || c->id < q->id) q = c;
         }
         UNLOCK();
@@ -600,12 +604,13 @@ static void worker_loop(void) {
     WAKE(g_idle_cv);
     for (;;) {
         while (g_job_head == g_job_tail) { g_worker_busy = 0; WAKE(g_idle_cv); WAIT(g_work_cv); }
+        const unsigned at = g_job_head;
         const ge_job j = g_job[g_job_head++ % JOBS];
         g_worker_busy = 1;
         WAKE(g_idle_cv);
         UNLOCK();
         const uint64_t t0 = psp_sched_now_us();
-        if (j.fn) j.fn(j.arg); else run_queues();
+        if (j.fn) j.fn(j.arg); else run_queues(at);
         if (j.fn) g_job_us += psp_sched_now_us() - t0;
         LOCK();
         g_jobs_done++;
@@ -664,11 +669,12 @@ static void enqueue(int head) {
     q->start = q->list = start;
     q->stall = stall;
     q->cbid  = cbid;
+    q->job   = g_job_tail + JOBS;
     q->used  = 1;
     g_snap_len[slot] = snap;
     (void)head;
     const uint32_t id = q->id;
-    if (g_threaded) { push_job(NULL, NULL); UNLOCK(); }
+    if (g_threaded) { push_job(NULL, NULL); q->job = g_job_tail - 1; UNLOCK(); }
     else run_list(q);
     psp_ge_poll();
     psp_ret(id);

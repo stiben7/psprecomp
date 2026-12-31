@@ -140,6 +140,10 @@ void psp_gpu_pos_override_add(uint32_t addr, uint32_t stride, uint32_t nverts, c
 void psp_gpu_pos_override_clear(void);
 int psp_gpu_pos_override_has(uint32_t addr);
 
+/* A strip's fuller stand-in: corners as float u, v, RGBA8, float x, y, z (24 bytes; the place in the strip's own units), triangles as
+   16-bit indices. The hook gets an unindexed strip's corner count, vertex type and bytes; 1 = draw *out instead (GPU vertex path only). */
+typedef struct { const uint8_t *v; uint32_t nv; const uint16_t *idx; uint32_t nidx; } psp_gpu_mesh;
+void psp_gpu_set_mesh_hook(int (*fn)(uint32_t count, uint32_t vt, const uint8_t *data, uint32_t bytes, psp_gpu_mesh *out));
 void psp_gpu_set_prim_hook(void (*fn)(uint32_t vaddr, uint32_t count, uint32_t vt, uint32_t iaddr, uint32_t tex));
 int  psp_gpu_gpu_transform(void);
 const psp_gpu_backend *psp_gpu_get_backend(void);
