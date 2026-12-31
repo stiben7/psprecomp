@@ -207,6 +207,7 @@ void psp_io_read_totals(uint64_t *reads, uint64_t *bytes, uint64_t *us);
    at a time, once armed: the next read that starts in at's sector, and the reads that carry straight on from it. */
 void psp_io_set_read_overlay(int64_t at, const void *data, int64_t len);   /* also for a mod's replacement of that file */
 void psp_io_arm_read_overlay(int64_t at);
+void psp_io_arm_read_overlay_near(int64_t at);   /* only for a read that starts in the same sector: for entries packed close together */
 /* Copies n bytes of the disc image at off; returns how many. */
 size_t psp_io_iso_peek(int64_t off, void *dst, size_t n);
 void psp_io_set_ms_root(const char *dir);

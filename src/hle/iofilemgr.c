@@ -773,11 +773,12 @@ static void hle_Close(void) {
     psp_ret(0);
 }
 
-#define MAX_OV 256
+#define MAX_OV 1536
 /* Read overlays: data that replaces the disc image at [at, at + len), for one read at a time. Arming one makes the next
    read that starts in the sector holding 'at' take it, along with the reads that carry straight on from it; any other
    read (a neighbour's, which may share the last sectors) gets the disc. It disarms once the whole of it has been read. */
-static struct { const uint8_t *data; int64_t at, len, next; int armed; void *h; } g_ov[MAX_OV];   /* at: in the disc image (a mod's replacement file is read at the same places) */
+static struct { const uint8_t *data; int64_t at, len, next; int armed; void *h; } g_ov[MAX_OV];   /* armed: 1 any read that covers 'at', 2 only one that starts in its sector.
+   at: in the disc image (a mod's replacement file is read at the same places) */
 static int g_nov;
 void psp_io_set_read_overlay(int64_t at, const void *data, int64_t len) {
     int i = 0;
@@ -789,13 +790,16 @@ void psp_io_set_read_overlay(int64_t at, const void *data, int64_t len) {
 void psp_io_arm_read_overlay(int64_t at) {
     for (int i = 0; i < g_nov; i++) if (g_ov[i].at == at) { g_ov[i].armed = 1; g_ov[i].h = NULL; }
 }
+void psp_io_arm_read_overlay_near(int64_t at) {
+    for (int i = 0; i < g_nov; i++) if (g_ov[i].at == at) { g_ov[i].armed = 2; g_ov[i].h = NULL; }
+}
 /* patches a read of n bytes of the disc image at a into buf */
 static void ov_apply(void *h, int iso, int64_t a, uint8_t *buf, size_t n) {
     for (int o = 0; o < g_nov; o++) {
         const int64_t at = g_ov[o].at, len = g_ov[o].len;
         int take = 0;
         if (g_ov[o].h == h && h && a == g_ov[o].next) take = 1;                                   /* carries straight on */
-        else if (g_ov[o].armed && a <= at && a + (int64_t)n > at) take = 1;   /* a read that covers its start */
+        else if (g_ov[o].armed && a <= at && a + (int64_t)n > at && (g_ov[o].armed == 1 || at - a < 2048)) take = 1;   /* a read that covers its start */
         if (!take) continue;
         const int64_t lo = a > at ? a : at, hi = a + (int64_t)n < at + len ? a + (int64_t)n : at + len;
         if (hi > lo) memcpy(buf + (lo - a), g_ov[o].data + (lo - at), (size_t)(hi - lo));
