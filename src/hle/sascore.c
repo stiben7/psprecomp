@@ -36,7 +36,8 @@ typedef struct {
     int16_t  decoded[28];
     int      decoded_valid;
 
-    uint32_t pitch;
+    uint32_t pitch, rate;    /* what the game set; that times stray, which is what plays */
+    float    stray;
     uint32_t frac;
 
     int32_t  vol_l, vol_r;
@@ -67,7 +68,8 @@ static uint64_t  g_samples_nonzero;
 void psp_sas_reset(void) {
     memset(g_voice, 0, sizeof g_voice);
     for (int i = 0; i < SAS_VOICES; i++) {
-        g_voice[i].pitch = 0x1000;
+        g_voice[i].pitch = g_voice[i].rate = 0x1000;
+        g_voice[i].stray = 1.0f;
         g_voice[i].vol_l = 0x1000;
         g_voice[i].vol_r = 0x1000;
         g_voice[i].attack_type  = CURVE_LINEAR_INC;
@@ -251,7 +253,7 @@ static float alt_at(const psp_sas_alt *a, double at, int kind) {
 static int32_t alt_sample(sas_voice *v) {
     const psp_sas_alt *a = v->alt;
     const double guest = (double)((int64_t)(v->pos / 16) * 28 - 28 + v->sample_idx) + v->frac * (1.0 / 4096.0);
-    const double at = a->lag + guest * a->ratio, step = v->pitch * a->ratio * (1.0 / 4096.0);
+    const double at = a->lag + guest * a->ratio, step = v->rate * a->ratio * (1.0 / 4096.0);
     const int kind = step < 1.1 ? 0 : step < 1.4 ? 1 : step < 1.8 ? 2 : step < 2.25 ? 3 : 4;
     if (at < v->alt_last - 0.5) { v->alt_old = v->alt_last; v->alt_fade = ALT_FADE; }
     v->alt_last = at;
@@ -300,7 +302,7 @@ static void render(int32_t *all_l, int32_t *all_r, uint32_t samples, uint32_t so
                 mix_r[i] += (s * v->vol_r) >> 12;
             }
 
-            v->frac += v->pitch;
+            v->frac += v->rate;
             while (v->frac >= 0x1000) {
                 v->frac -= 0x1000;
                 v->sample_idx++;
@@ -348,10 +350,15 @@ static void hle_SetVoice(void) {
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
+static float (*g_stray)(uint32_t, uint32_t);
+void psp_sas_set_stray(float (*stray)(uint32_t, uint32_t)) { g_stray = stray; }
+static void set_rate(sas_voice *v) { v->rate = v->stray == 1.0f ? v->pitch : (uint32_t)((float)v->pitch * v->stray + 0.5f); }
+
 static void hle_SetPitch(void) {
     sas_voice *v = voice_arg();
     if (!v) { psp_ret(SCE_KERNEL_ERROR_ERROR); return; }
     v->pitch = psp_arg(2);
+    set_rate(v);
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
@@ -456,6 +463,8 @@ static void hle_SetKeyOn(void) {
     v->env_state = ENV_ATTACK;
     v->alt = g_alt_find ? g_alt_find(v->vag_addr, v->vag_size) : NULL;
     v->alt_last = -1e9; v->alt_fade = 0; v->looped = 0;
+    v->stray = g_stray ? g_stray(v->vag_addr, v->vag_size) : 1.0f;
+    set_rate(v);
     if (!v->attack_rate) v->attack_rate = 0x40000000 / 64;
     if (sas_trace()) fprintf(stderr, "sas: voice %u key on (pitch 0x%X vol %d/%d)\n",
                              psp_arg(1), v->pitch, v->vol_l, v->vol_r);

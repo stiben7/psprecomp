@@ -122,6 +122,8 @@ void psp_sas_set_song(int (*begin)(uint32_t *addr, uint32_t *size), void (*mix)(
    Sample i of the game's sound is at lag + i * ratio; `guest` is the length of the game's sound. */
 typedef struct { const int16_t *pcm; uint32_t samples, guest; float lag, ratio, gain; } psp_sas_alt;
 void psp_sas_set_alt(const psp_sas_alt *(*find)(uint32_t vag_addr, uint32_t vag_size));
+/* How much faster (above 1) or slower a voice plays: `stray` is asked when a voice starts (NULL: as the game says). */
+void psp_sas_set_stray(float (*stray)(uint32_t vag_addr, uint32_t vag_size));
 void psp_sas_set_classifier(int (*kind_of)(uint32_t vag_addr, uint32_t vag_size));
 
 void psp_io_init(void);
